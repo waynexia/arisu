@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Arisu",
+    "description": "A proactive personal agent that talks to you over Telegram, runs one-off and periodic tasks in separate DSH sessions, and maintains its own memories and skills. Configure cwd, state directory and the Telegram bot token file in ~/.arisu/config.json. The Host must keep running for Telegram polling and scheduled tasks; the bot token is read from a separate file and is never committed. Arisu sends Telegram messages and model requests when active; turning the plugin off stops its polling, task dispatch and message delivery while leaving its workspace files intact."
+  }
+}
