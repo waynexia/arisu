@@ -448,15 +448,6 @@ export class TaskManager {
       task.status = 'idle'
     }
     await this.host.state.save().catch(() => {})
-    this.host.logger.appendJsonl('turns.jsonl', {
-      role: 'task',
-      sessionId: turn.sessionId,
-      taskId: task.id,
-      turn: turn.turn,
-      toolCalls: turn.toolCalls,
-      durationMs: turn.endedAt - turn.startedAt,
-      reported: turn.reportedExplicitly,
-    })
   }
 
   async markAgentError(sessionId: string, error: unknown): Promise<void> {
