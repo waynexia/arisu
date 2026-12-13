@@ -168,6 +168,18 @@ export function errorMessage(error: unknown): string {
   return String(error)
 }
 
+/** Normalize HH:MM or HH:MM:SS into the HH:MM:SS form DSH Schedule expects. */
+export function normalizeClockTime(value: unknown, label = 'time'): string {
+  const text = String(value ?? '').trim()
+  const match = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(text)
+  if (!match) throw new Error(`${label} 必须形如 HH:MM 或 HH:MM:SS`)
+  const hour = Number(match[1])
+  const minute = Number(match[2])
+  const second = match[3] === undefined ? 0 : Number(match[3])
+  if (hour > 23 || minute > 59 || second > 59) throw new Error(`${label} 不是有效时间`)
+  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:${String(second).padStart(2, '0')}`
+}
+
 export function pickTextBlocks(content: unknown): string {
   if (!Array.isArray(content)) return ''
   const texts: string[] = []

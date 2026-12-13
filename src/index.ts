@@ -15,13 +15,16 @@ import { ReflectionManager } from './reflection.js'
 import { TelegramApi, TelegramGateway } from './telegram.js'
 import { buildTools } from './tools.js'
 import { buildReminderSchedulePrompt, looksLikeCorrection } from './prompts.js'
-import { abortError, errorMessage, truncate } from './util.js'
+import { abortError, errorMessage, normalizeClockTime, truncate } from './util.js'
 
 export const name = 'arisu'
 export const inject = [
   'agents',
   'sessionController',
+  'sessionPersistence',
   'workspaceRegistry',
+  'permissionPresets',
+  'approval',
   'tools',
   'systemPrompt',
   'skills',
@@ -242,7 +245,7 @@ class ArisuApp {
     const timing = {
       kind: 'weekly',
       weekly: {
-        time: this.config.experience.curatorTime,
+        time: normalizeClockTime(this.config.experience.curatorTime, 'curatorTime'),
         time_zone: this.config.timeZone,
         weekdays: this.config.experience.curatorWeekdays,
       },

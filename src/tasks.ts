@@ -9,7 +9,7 @@ import type { Logger } from './logger.js'
 import type { StateStore } from './state.js'
 import type { SessionManager } from './sessions.js'
 import { buildTaskSchedulePrompt, buildImplicitReportPrompt } from './prompts.js'
-import { errorMessage, randomId, truncate } from './util.js'
+import { errorMessage, normalizeClockTime, randomId, truncate } from './util.js'
 
 const REPORT_STATUSES = ['completed', 'progress', 'waiting', 'blocked', 'failed', 'quiet'] as const
 type ReportStatus = typeof REPORT_STATUSES[number]
@@ -21,17 +21,6 @@ export interface TaskManagerHost {
   logger: Logger
   sessions: SessionManager
   notifyUser(text: string): Promise<{ chatId: string; chunks: number }>
-}
-
-function normalizeTime(value: unknown, label: string): string {
-  const text = String(value ?? '').trim()
-  const match = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(text)
-  if (!match) throw new Error(`${label} 必须形如 HH:MM`)
-  const hour = Number(match[1])
-  const minute = Number(match[2])
-  const second = match[3] === undefined ? undefined : Number(match[3])
-  if (hour > 23 || minute > 59 || (second !== undefined && second > 59)) throw new Error(`${label} 不是有效时间`)
-  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}${second === undefined ? '' : `:${String(second).padStart(2, '0')}`}`
 }
 
 export function buildTimingFromArgs(args: Record<string, unknown>, config: ArisuConfig): Record<string, unknown> {
@@ -54,7 +43,7 @@ export function buildTimingFromArgs(args: Record<string, unknown>, config: Arisu
       return { kind: 'every', every_seconds: Math.floor(seconds) }
     }
     case 'daily': {
-      return { kind: 'daily', daily: { time: normalizeTime(args.time, 'time'), time_zone: timeZone } }
+      return { kind: 'daily', daily: { time: normalizeClockTime(args.time, 'time'), time_zone: timeZone } }
     }
     case 'weekly': {
       const raw = Array.isArray(args.weekdays) ? args.weekdays.map(Number) : []
@@ -62,7 +51,7 @@ export function buildTimingFromArgs(args: Record<string, unknown>, config: Arisu
       if (weekdays.length === 0) throw new Error('weekly 需要 weekdays 数组（1=周一 … 7=周日）')
       return {
         kind: 'weekly',
-        weekly: { time: normalizeTime(args.time, 'time'), time_zone: timeZone, weekdays },
+        weekly: { time: normalizeClockTime(args.time, 'time'), time_zone: timeZone, weekdays },
       }
     }
     case 'cron': {

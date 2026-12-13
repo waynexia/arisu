@@ -81,7 +81,7 @@ function normalizeConfig(raw: unknown, base: ArisuConfig): ArisuConfig {
       curatorWeekdays: Array.isArray(exp?.curatorWeekdays)
         ? exp.curatorWeekdays.map((d: unknown) => Number(d)).filter((d: number) => Number.isInteger(d) && d >= 1 && d <= 7)
         : [1],
-      curatorTime: typeof exp?.curatorTime === 'string' && /^\d{1,2}:\d{2}$/.test(exp.curatorTime) ? exp.curatorTime : '04:00',
+      curatorTime: typeof exp?.curatorTime === 'string' && /^\d{1,2}:\d{2}(?::\d{2})?$/.test(exp.curatorTime) ? exp.curatorTime : '04:00',
     },
   }
   if (config.experience.curatorWeekdays.length === 0) config.experience.curatorWeekdays = [1]

@@ -30,11 +30,11 @@ test('buildTimingFromArgs validates and normalizes timings', () => {
   assert.deepEqual(buildTimingFromArgs({ kind: 'after', after_seconds: 30 }, config), { kind: 'after', after_seconds: 30 })
   assert.deepEqual(buildTimingFromArgs({ kind: 'daily', time: '9:05' }, config), {
     kind: 'daily',
-    daily: { time: '09:05', time_zone: 'Asia/Shanghai' },
+    daily: { time: '09:05:00', time_zone: 'Asia/Shanghai' },
   })
   assert.deepEqual(buildTimingFromArgs({ kind: 'weekly', time: '09:00', weekdays: [5, 1, 5] }, config), {
     kind: 'weekly',
-    weekly: { time: '09:00', time_zone: 'Asia/Shanghai', weekdays: [1, 5] },
+    weekly: { time: '09:00:00', time_zone: 'Asia/Shanghai', weekdays: [1, 5] },
   })
   assert.throws(() => buildTimingFromArgs({ kind: 'every', every_seconds: 10 }, config), /60/)
   assert.throws(() => buildTimingFromArgs({ kind: 'weekly', time: '9:00', weekdays: [] }, config), /weekdays/)
