@@ -17,7 +17,9 @@ import { buildTools } from './tools.js'
 import { buildReminderSchedulePrompt, looksLikeCorrection } from './prompts.js'
 import { MainCompactor } from './compaction.js'
 import { TopicRouter } from './topics.js'
+import { MainTriage } from './triage.js'
 import { LifecycleManager } from './lifecycle.js'
+import { addRecentRoute } from './state.js'
 import { abortError, errorMessage, normalizeClockTime, truncate } from './util.js'
 
 export const name = 'arisu'
@@ -48,6 +50,7 @@ class ArisuApp {
   reflection!: ReflectionManager
   compactor!: MainCompactor
   router!: TopicRouter
+  triage!: MainTriage
   lifecycle!: LifecycleManager
   gateway?: TelegramGateway
   private api?: TelegramApi
@@ -115,6 +118,19 @@ class ArisuApp {
         await this.ctx.workspaceRegistry.archiveSession?.(sessionId)
       },
     })
+    this.triage = new MainTriage({
+      config: this.config,
+      state: this.state,
+      logger: this.logger,
+      sessions: this.sessions,
+      tasks: this.tasks,
+      archiveSession: async (sessionId) => {
+        await this.ctx.workspaceRegistry.archiveSession?.(sessionId)
+      },
+      cancelSession: async (sessionId) => {
+        await this.ctx.sessionController.cancel?.({ sessionId })
+      },
+    })
     this.router = new TopicRouter({
       config: this.config,
       state: this.state,
@@ -122,6 +138,7 @@ class ArisuApp {
       sessions: this.sessions,
       tasks: this.tasks,
       compactor: this.compactor,
+      triage: this.triage,
     })
     this.lifecycle = new LifecycleManager({
       config: this.config,
@@ -215,20 +232,15 @@ class ArisuApp {
           onSent: async ({ chatId, messageId, meta }) => {
             if (!meta?.sessionId) return
             const key = `${chatId}:${messageId}`
+            const turn = meta.turn ?? this.sessions.getCurrentTurnContext(meta.sessionId)?.turn
             this.state.mutate(data => {
-              data.routing.recentRoutes[key] = {
+              addRecentRoute(data, key, {
                 sessionId: meta.sessionId!,
                 role: meta.role ?? 'task',
                 ...(meta.taskId ? { taskId: meta.taskId } : {}),
                 at: Date.now(),
-              }
-              const entries = Object.entries(data.routing.recentRoutes)
-              if (entries.length > 300) {
-                entries
-                  .sort((a, b) => (b[1].at ?? 0) - (a[1].at ?? 0))
-                  .slice(300)
-                  .forEach(([staleKey]) => { delete data.routing.recentRoutes[staleKey] })
-              }
+                ...(turn !== undefined ? { turn } : {}),
+              })
             })
             await this.state.save().catch(() => {})
           },
@@ -385,7 +397,7 @@ class ArisuApp {
 
   async notifyUser(
     text: string,
-    meta?: { sessionId?: string; taskId?: string; role?: 'main' | 'task' },
+    meta?: { sessionId?: string; taskId?: string; role?: 'main' | 'task'; turn?: number },
   ): Promise<{ chatId: string; chunks: number }> {
     if (!this.gateway) throw new Error('Telegram 网关未启动或未配置 token')
     const result = await this.gateway.notifyOwner(text, this.controller.signal, meta)
@@ -590,6 +602,7 @@ class ArisuApp {
         sessionId: turn.sessionId,
         role: (turn.role === 'main' ? 'main' : 'task') as 'main' | 'task',
         ...(task ? { taskId: task.id } : {}),
+        turn: turn.turn,
       }
       for (const chatId of chats) {
         this.gateway.sendMessage(chatId, turn.finalText, this.controller.signal, meta)
@@ -617,6 +630,8 @@ class ArisuApp {
           }
         }
       }
+    } else if (turn.role === 'router') {
+      this.triage.handleTurnEnd(turn)
     } else {
       this.reflection.handleInternalTurnEnd(turn.role, turn)
     }
@@ -649,6 +664,11 @@ class ArisuApp {
     }
     try {
       await this.reflection?.stop()
+    } catch {
+      // ignore
+    }
+    try {
+      await this.triage?.stop()
     } catch {
       // ignore
     }

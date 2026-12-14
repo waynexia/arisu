@@ -4,8 +4,10 @@ import type { StateStore } from './state.js'
 import type { SessionManager } from './sessions.js'
 import type { TaskManager } from './tasks.js'
 import type { MainCompactor } from './compaction.js'
+import type { MainTriage } from './triage.js'
+import { addRecentRoute } from './state.js'
 import { chooseRoute } from './routing.js'
-import { buildTopicReferencePrompt, looksLikeCorrection } from './prompts.js'
+import { buildOffloadContinuationPrompt, buildTopicReferencePrompt, looksLikeCorrection } from './prompts.js'
 import { extractLastUserText } from './sessionLog.js'
 import { errorMessage, randomId } from './util.js'
 
@@ -16,6 +18,8 @@ export interface TopicRouterHost {
   sessions: SessionManager
   tasks: TaskManager
   compactor: MainCompactor
+  /** Optional lightweight router that keeps follow-ups to offloaded content out of main. */
+  triage?: MainTriage
 }
 
 export interface RouteOutcome {
@@ -24,6 +28,8 @@ export interface RouteOutcome {
   sessionId?: string
   reason: string
   createdTaskId?: string
+  /** Specific offload anchor this message was routed to continue, when applicable. */
+  anchorId?: string
 }
 
 interface ToolTurnContext {
@@ -87,6 +93,25 @@ export class TopicRouter {
     return now - base > this.config.lifecycle.maxContinueDays * 86400_000
   }
 
+  private async recordInboundRoute(
+    message: InboundMessage,
+    sessionId: string,
+    role: 'main' | 'task',
+    taskId?: string,
+  ): Promise<void> {
+    const key = `${message.chatId}:${message.messageId}`
+    this.state.mutate(data => {
+      addRecentRoute(data, key, {
+        sessionId,
+        ...(role === 'task' && taskId ? { taskId } : {}),
+        role,
+        at: Date.now(),
+        requestId: message.requestId,
+      })
+    })
+    await this.state.save().catch(() => {})
+  }
+
   async deliverInboundToMain(message: InboundMessage, reason: string): Promise<RouteOutcome> {
     const mainId = await this.host.sessions.mainIdOrCreate(3)
     await this.markMainActivity()
@@ -99,6 +124,7 @@ export class TopicRouter {
       text: message.text,
       correction: looksLikeCorrection(message.text),
     })
+    await this.recordInboundRoute(message, mainId, 'main')
     this.logRoute({
       type: 'inbound',
       target: 'main',
@@ -108,6 +134,46 @@ export class TopicRouter {
       messageId: message.messageId,
     })
     return { target: 'main', sessionId: mainId, reason }
+  }
+
+  /**
+   * Last gate before main: ask the lightweight router whether this message is
+   * actually continuing content that has already been offloaded. A confident
+   * match bypasses main completely and continues the exact offload anchor.
+   */
+  private async deliverViaMainGate(
+    message: InboundMessage,
+    text: string,
+    reason: string,
+  ): Promise<RouteOutcome> {
+    const triage = this.host.triage
+    if (triage) {
+      try {
+        const routed = await triage.route(text)
+        if (routed) {
+          const promptText = buildOffloadContinuationPrompt({
+            anchor: routed.anchor,
+            task: routed.task,
+            message: text,
+          })
+          try {
+            return await this.deliverInboundToTask(routed.task, text, message, {
+              manual: false,
+              reason: `triage:${routed.anchor.id}:${routed.confidence.toFixed(2)}`,
+              promptText,
+              anchorId: routed.anchor.id,
+            })
+          } catch (error) {
+            this.host.logger.warn(
+              `续问路由命中 ${routed.anchor.id} 但投递失败，改由主会话处理：${errorMessage(error)}`,
+            )
+          }
+        }
+      } catch (error) {
+        this.host.logger.warn(`主会话入口续问路由失败，改由主会话处理：${errorMessage(error)}`)
+      }
+    }
+    return this.deliverInboundToMain(message, reason)
   }
 
   async routeInbound(message: InboundMessage): Promise<RouteOutcome> {
@@ -133,6 +199,9 @@ export class TopicRouter {
       const route = this.state.data.routing.recentRoutes[key]
       if (route) {
         if (route.role === 'main') {
+          // An explicit reply to a still-main message is authoritative. Messages
+          // from offloaded turns were already retargeted to their topic when the
+          // main fork happened, so this route should go straight to main.
           return this.deliverInboundToMain(message, `reply-to:${key}`)
         }
         const task = route.taskId
@@ -171,14 +240,14 @@ export class TopicRouter {
         this.host.logger.warn(`参考旧会话 ${decision.reference.id} 创建新会话失败，改由主会话处理：${errorMessage(error)}`)
       }
     }
-    return this.deliverInboundToMain(message, decision.reason)
+    return this.deliverViaMainGate(message, text, decision.reason)
   }
 
   private async deliverInboundToTask(
     task: TaskRecord,
     text: string,
     message: InboundMessage,
-    options: { manual: boolean; reason?: string },
+    options: { manual: boolean; reason?: string; promptText?: string; anchorId?: string },
   ): Promise<RouteOutcome> {
     if (this.isExpired(task)) {
       return this.deliverInboundToReferenceTask(task, text, message, {
@@ -190,13 +259,14 @@ export class TopicRouter {
     if (task.status === 'cancelled' || (task.status === 'archived' && task.archivedReason !== 'expired')) {
       throw new Error(`任务/话题 ${task.id} 当前状态为 ${task.status}，不能路由消息`)
     }
-    const result = await this.host.tasks.sendToTask(task.id, text, {
+    const result = await this.host.tasks.sendToTask(task.id, options.promptText ?? text, {
       requestId: message.requestId,
       telegramChats: [message.chatId],
       correction: looksLikeCorrection(text),
       userId: message.userId,
       pendingText: text,
     })
+    await this.recordInboundRoute(message, result.sessionId, 'task', result.task.id)
     const reason = options.reason ?? (options.manual ? 'manual-switch' : 'route')
     this.logRoute({
       type: 'inbound',
@@ -206,12 +276,14 @@ export class TopicRouter {
       sessionId: result.sessionId,
       requestId: message.requestId,
       messageId: message.messageId,
+      ...(options.anchorId ? { anchorId: options.anchorId } : {}),
     })
     return {
       target: options.manual ? 'manual' : 'task',
       taskId: result.task.id,
       sessionId: result.sessionId,
       reason,
+      ...(options.anchorId ? { anchorId: options.anchorId } : {}),
     }
   }
 
@@ -229,6 +301,7 @@ export class TopicRouter {
       userId: message.userId,
       updateManual: options.updateManual ? oldTask.id : undefined,
     })
+    await this.recordInboundRoute(message, created.sessionId, 'task', created.task.id)
     this.logRoute({
       type: 'inbound',
       target: 'reference',
@@ -313,6 +386,7 @@ export class TopicRouter {
         userId: incoming.userId,
         pendingText: text.trim(),
       })
+      await this.recordInboundRoute(incoming, created.sessionId, 'task', created.task.id)
     }
     this.logRoute({
       type: 'command_new',
@@ -336,6 +410,7 @@ export class TopicRouter {
       text,
       correction: looksLikeCorrection(text),
     })
+    await this.recordInboundRoute(incoming, mainId, 'main')
     this.logRoute({
       type: 'inbound',
       target: 'main',

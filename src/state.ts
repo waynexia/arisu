@@ -1,8 +1,11 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import type { RoleSessionMap, StateData } from './types.js'
+import type { OffloadAnchor, RoleSessionMap, StateData, TelegramMessageRoute } from './types.js'
 import type { Logger } from './logger.js'
 import { SerialQueue, atomicWriteFile, ensureDirSync, parseJsonSafe } from './util.js'
+
+export const MAX_RECENT_ROUTES = 300
+export const MAX_OFFLOAD_ANCHORS = 80
 
 function defaultState(): StateData {
   return {
@@ -13,7 +16,7 @@ function defaultState(): StateData {
     tasks: {},
     internalSessions: {},
     reflection: { lastAtBySession: {}, countToday: 0 },
-    routing: { recentRoutes: {} },
+    routing: { recentRoutes: {}, offloads: [] },
     lifecycle: { idleHandledAt: {} },
     mainHistory: [],
   }
@@ -52,6 +55,7 @@ function normalizeState(raw: unknown): StateData {
         : {}),
       ...(typeof (routingRaw as any).manualSetAt === 'number' ? { manualSetAt: (routingRaw as any).manualSetAt } : {}),
       recentRoutes: normalizeRecentRoutes((routingRaw as any).recentRoutes),
+      offloads: normalizeOffloadAnchors((routingRaw as any).offloads),
     },
     lifecycle: {
       ...(typeof (lifecycleRaw as any).lastSweepAt === 'number' ? { lastSweepAt: (lifecycleRaw as any).lastSweepAt } : {}),
@@ -94,11 +98,89 @@ function normalizeRecentRoutes(raw: unknown): Record<string, any> {
       role: value.role,
       ...(typeof value.taskId === 'string' && value.taskId ? { taskId: value.taskId } : {}),
       at: typeof value.at === 'number' ? value.at : Date.now(),
+      ...(Number.isInteger(value.turn) && value.turn >= 1 ? { turn: value.turn } : {}),
+      ...(typeof value.requestId === 'string' && value.requestId ? { requestId: value.requestId } : {}),
     }
   }
   // Bound the reply-to route history to the newest 300 entries.
-  const bounded = Object.entries(out).sort((a, b) => (b[1].at ?? 0) - (a[1].at ?? 0)).slice(0, 300)
+  const bounded = Object.entries(out).sort((a, b) => (b[1].at ?? 0) - (a[1].at ?? 0)).slice(0, MAX_RECENT_ROUTES)
   return Object.fromEntries(bounded)
+}
+
+function normalizeOffloadAnchors(raw: unknown): OffloadAnchor[] {
+  if (!Array.isArray(raw)) return []
+  const out: OffloadAnchor[] = []
+  for (const value of raw) {
+    if (!value || typeof value !== 'object') continue
+    const item = value as any
+    if (typeof item.id !== 'string' || !item.id) continue
+    if (typeof item.taskId !== 'string' || !item.taskId) continue
+    if (typeof item.sessionId !== 'string' || !item.sessionId) continue
+    if (typeof item.sourceSessionId !== 'string' || !item.sourceSessionId) continue
+    const kind = item.kind === 'offload_batch' || item.kind === 'route' ? item.kind : 'offload'
+    out.push({
+      id: item.id,
+      at: typeof item.at === 'number' ? item.at : Date.now(),
+      taskId: item.taskId,
+      sessionId: item.sessionId,
+      sourceSessionId: item.sourceSessionId,
+      ...(typeof item.newMainSessionId === 'string' && item.newMainSessionId
+        ? { newMainSessionId: item.newMainSessionId }
+        : {}),
+      ...(typeof item.atSeq === 'number' ? { atSeq: item.atSeq } : {}),
+      turns: Array.isArray(item.turns)
+        ? [...new Set<number>(
+            item.turns
+              .map((n: unknown) => Number(n))
+              .filter((n: number) => Number.isInteger(n) && n >= 1),
+          )].sort((a: number, b: number) => a - b)
+        : [],
+      userText: typeof item.userText === 'string' ? item.userText : '',
+      ...(typeof item.assistantText === 'string' && item.assistantText ? { assistantText: item.assistantText } : {}),
+      kind,
+    })
+  }
+  out.sort((a, b) => a.at - b.at)
+  return out.slice(-MAX_OFFLOAD_ANCHORS)
+}
+
+/** Insert/replace a reply-to route and keep the newest entries only. */
+export function addRecentRoute(data: StateData, key: string, route: TelegramMessageRoute): void {
+  data.routing.recentRoutes[key] = route
+  const entries = Object.entries(data.routing.recentRoutes)
+  if (entries.length <= MAX_RECENT_ROUTES) return
+  entries
+    .sort((a, b) => (b[1].at ?? 0) - (a[1].at ?? 0))
+    .slice(MAX_RECENT_ROUTES)
+    .forEach(([staleKey]) => { delete data.routing.recentRoutes[staleKey] })
+}
+
+/**
+ * Attach the turn number to the reply-to route belonging to an inbound prompt
+ * once the DSH user/message event identifies that prompt. This lets a later
+ * main fork migrate the message to its offloaded topic without guessing from
+ * wall-clock time.
+ */
+export function stampRecentRouteTurn(data: StateData, requestId: string, turn: number): boolean {
+  let changed = false
+  for (const route of Object.values(data.routing.recentRoutes)) {
+    if (route.requestId !== requestId) continue
+    delete route.requestId
+    if (route.turn === undefined && Number.isInteger(turn) && turn >= 1) {
+      route.turn = turn
+      changed = true
+    }
+  }
+  return changed
+}
+
+export function appendOffloadAnchor(data: StateData, anchor: OffloadAnchor): void {
+  data.routing.offloads = [
+    ...data.routing.offloads.filter(item => item.id !== anchor.id),
+    anchor,
+  ]
+    .sort((a, b) => a.at - b.at)
+    .slice(-MAX_OFFLOAD_ANCHORS)
 }
 
 function isHandoff(raw: unknown): raw is Record<string, unknown> {

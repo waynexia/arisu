@@ -8,7 +8,9 @@ Arisu 是一个面向个人日常事务的主动型 DSH（DeepSeek Harness）插
 - **会话自动路由**：
   - 每个具体任务/话题都有独立的 DSH 原生 session（kind：`topic` / `one-off` / `scheduled`）。
   - 插件维护话题目录（标题、描述、关键词、摘要、最近活动时间）。明显匹配的消息会直接路由到对应话题会话，不需要经过主会话展开细节。
+  - **主会话入口续问小路由**：对于没有命中关键词、也没有明确 reply-to 指向主会话的消息，在它真正进入主会话之前，插件会用一次很轻的内部 router 会话，对照最近的 offload 锚点（当时用户消息、当时回复、回合号）判断它是否在接续已经 offload 过的内容。高置信命中时不会进入主会话，而是直接送到对应话题会话，并带上一段指向「具体那条 offload 锚点」的续问上下文。拿不准、低置信、超时或路由失败都会照常进入主会话。
   - 用户回复 Arisu 的某条消息时，插件根据发送的 Telegram message_id 记录把回复准确路由回原会话。
+  - 每次 offload 会记录消息级 offload 锚点（原用户消息、原回复、回合号、目标话题/session）；主会话 fork 时，属于被移出回合的旧回复/用户消息路由也会自动改指到对应话题会话。因此回复一条已被 offload 的旧消息时，不需要模型再判断，会直接续到那个话题。
   - 不确定属于哪个话题、或一两句话还说不清的消息会先交给主会话；明晰后再 offload 到独立话题会话。
 - **主会话 offload 与 DSH fork（非全量、话题相关的智能压缩）**：
   - `arisu_topic_send` / `arisu_topic_create` 把消息转交给话题会话，由该会话直接回复 Telegram，并可自动 rewind 主会话，让主会话看起来从始至终都聚焦。
@@ -28,21 +30,23 @@ Arisu 是一个面向个人日常事务的主动型 DSH（DeepSeek Harness）插
 ## 在工作区中的结构
 
 ```text
-Telegram <-> TopicRouter（自动路由 / 人工命令 / reply-to 映射）
+Telegram <-> TopicRouter（关键词路由 / 人工命令 / reply-to 映射）
                 |
-                ├─ 明确匹配 / 手动指定 ──> 话题/任务会话 (DSH 原生 session，arisu-task preset)
-                |                              |- arisu_topic_update 维护摘要/关键词
-                |                              |- arisu_report（一次性/周期任务）
-                |                              `- 回复自动发回 Telegram
-                ├─ 不确定/新话题 ──> Arisu 主会话 (DSH 原生 session，arisu-main preset)
-                |                     |- arisu_topic_send / arisu_topic_create / arisu_offload_topic / arisu_offload_topics / arisu_main_rewind
-                |                     `- 话题目录 + 交接摘要自动注入系统提示
+                ├─ 明确匹配 / 手动指定 / 续上 offload 锚点 ──> 话题/任务会话 (DSH 原生 session，arisu-task preset)
+                |                                                    |- arisu_topic_update 维护摘要/关键词
+                |                                                    |- arisu_report（一次性/周期任务）
+                |                                                    `- 回复自动发回 Telegram
+                ├─ 未命中 ──> MainTriage 续问小路由（临时内部 router 会话）
+                |                ├─ 高置信接续某个 offload 锚点 ──> 直接进对应话题会话（不进主会话）
+                |                └─ 拿不准 / 低置信 / 超时 / 失败 ──> Arisu 主会话 (DSH 原生 session，arisu-main preset)
+                |                                                            |- arisu_topic_send / arisu_topic_create / arisu_offload_topic / arisu_offload_topics / arisu_main_rewind
+                |                                                            `- 话题目录 + 交接摘要自动注入系统提示
                 ├─ LifecycleManager（定期扫描：5 天过期、6 小时空闲自省与主会话维护）
                 ├─ ReflectionManager（后台复盘、空闲总结、内部 assembler 会话拼装主会话交接）
                 └─ MainCompactor（事件边界计算、offload、fork 主会话、handoff 更新）
 ```
 
-所有由 Arisu 创建的主会话、话题/任务会话、Curator 与内部复盘/拼装会话都通过 DSH 原生 `sessionController.create` 创建（不自行指定 session id），主会话 fork 通过 `sessionController.fork` 创建，因此会作为普通 DSH 会话出现在对应工作区中，可在 DSH 中查看和切换。Arisu 在 `state.json` 中维护映射：`roleSessions.main` / `roleSessions.curator`、`mainHistory`、各 `tasks[].sessionId`，以及运行期的 `internalSessions`。
+所有由 Arisu 创建的主会话、话题/任务会话、Curator、内部复盘/拼装会话与临时续问路由会话都通过 DSH 原生 `sessionController.create` 创建（不自行指定 session id），主会话 fork 通过 `sessionController.fork` 创建，因此会作为普通 DSH 会话出现在对应工作区中，可在 DSH 中查看和切换。Arisu 在 `state.json` 中维护映射：`roleSessions.main` / `roleSessions.curator`、`mainHistory`、各 `tasks[].sessionId`、运行期的 `internalSessions`，以及供入口续问路由使用的 `routing.offloads` 锚点。
 
 ## Telegram 命令
 
@@ -78,7 +82,11 @@ Telegram <-> TopicRouter（自动路由 / 人工命令 / reply-to 映射）
   "routing": {
     "autoRoute": true,
     "autoRouteThreshold": 0.55,
-    "autoRouteMargin": 0.15
+    "autoRouteMargin": 0.15,
+    "mainTriage": true,
+    "mainTriageMinConfidence": 0.6,
+    "mainTriageTimeoutSeconds": 15,
+    "mainTriageMaxAnchors": 12
   },
   "lifecycle": {
     "idleHours": 6,
@@ -100,6 +108,9 @@ Telegram <-> TopicRouter（自动路由 / 人工命令 / reply-to 映射）
 ```
 
 - `routing.autoRouteThreshold` / `autoRouteMargin`：插件侧保守的自动路由阈值；达不到或两个话题太接近时交给主会话判断，避免误路由。提高阈值会更频繁经过主会话。
+- `routing.mainTriage`：是否启用主会话入口续问小路由（默认 true）。它使用一个无工具、临时创建并在判定后归档的内部 router 会话，只针对消息进入主会话前的 offload 锚点匹配；`/main <文本>` 这类显式命令仍直接进主会话。
+- `routing.mainTriageMinConfidence`：路由器给出的置信度达到该值才会把消息改道到话题会话（默认 0.6）。提高它更保守，更多消息会进入主会话。
+- `routing.mainTriageTimeoutSeconds` / `mainTriageMaxAnchors`：等待路由器判定的最长秒数（默认 15）以及一次判定最多带入的最近 offload 锚点数（默认 12）。超时或判定失败会安全回退主会话。
 - `lifecycle.idleHours`：默认 6；话题/主会话超过该时长无新用户消息时触发自省总结与维护。
 - `lifecycle.maxContinueDays`：默认 5；超过该天数的旧会话只作参考上下文，相关新内容会开新会话。
 - `lifecycle.rewindAfterRoute`：路由消息到话题会话后是否默认 fork 回退主会话当前回合（默认 true）。
@@ -119,7 +130,7 @@ npm test
 npm run check
 ```
 
-`lib/` 是本地安装实际运行的构建产物（已在 `.gitignore` 中忽略，安装前需 `npm run build`）。测试使用 Node 内置 `node:test`，覆盖状态存储、经验记忆/技能、Telegram 授权/绑定/分片/reply-to、任务调度、话题路由、5 天参考会话、DSH fork offload 与 handoff、6 小时空闲自省/过期扫描等核心逻辑。
+`lib/` 是本地安装实际运行的构建产物（已在 `.gitignore` 中忽略，安装前需 `npm run build`）。测试使用 Node 内置 `node:test`，覆盖状态存储、经验记忆/技能、Telegram 授权/绑定/分片/reply-to、任务调度、话题路由、入口续问小路由与限时回退、offload 锚点与旧回复迁移、5 天参考会话、DSH fork offload 与 handoff、6 小时空闲自省/过期扫描等核心逻辑。
 
 ## 安装到 DSH
 
@@ -129,6 +140,6 @@ npm run check
 
 - Telegram 轮询、定时任务、后台复盘、空闲扫描和主会话 fork/handoff 都需要 DSH Host 进程运行。
 - 目前只处理文本消息（图片/文件消息暂未接入）。
-- 自动路由是保守的关键词/短语匹配，拿不准会交给主会话判断；请让模型在话题 keywords 中填写可区分的短语以提升命中率。
+- 自动关键词路由是保守的短语匹配；入口续问小路由则在进主会话前多做一次轻量模型判定，拿不准仍会交给主会话判断。请让模型在话题 keywords 中填写可区分的短语以提升关键词命中率，并让主题在 `summary` 中保留近期结论。
 - 主会话 fork/offload 依赖运行版 DSH 的 `sessionController.fork` 与可读取的会话事件日志；若当前运行环境不提供这些能力，工具会返回明确错误并保留主会话不变。
 - 托管会话被设置为 `danger-full-access` 以便无人值守运行，请确保该 DSH profile 运行在你信任的本机账户下。

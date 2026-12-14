@@ -16,10 +16,12 @@ import {
   buildAssemblerInstructions,
   buildMemorySection,
   buildTopicDirectorySection,
+  buildMainTriageInstructions,
   looksLikeCorrection,
 } from './prompts.js'
 import { errorMessage, pickTextBlocks, sleep } from './util.js'
 import { buildSessionTranscript, type SessionEventLike } from './sessionLog.js'
+import { stampRecentRouteTurn } from './state.js'
 
 export type RoleDescriptor =
   | { role: 'main'; sessionId: string; preset: 'arisu-main'; title: string; retired?: boolean }
@@ -27,6 +29,7 @@ export type RoleDescriptor =
   | { role: 'reflection'; sessionId: string; preset: 'arisu-task'; title: string }
   | { role: 'curator'; sessionId: string; preset: 'arisu-task'; title: string }
   | { role: 'assembler'; sessionId: string; preset: 'arisu-task'; title: string }
+  | { role: 'router'; sessionId: string; preset: 'arisu-task'; title: string }
 
 interface TurnStateInternal {
   turn: number
@@ -143,6 +146,7 @@ export class SessionManager {
     if (internal) {
       if (internal.role === 'curator') return { role: 'curator', sessionId, preset: 'arisu-task', title: internal.title }
       if (internal.role === 'assembler') return { role: 'assembler', sessionId, preset: 'arisu-task', title: internal.title }
+      if (internal.role === 'router') return { role: 'router', sessionId, preset: 'arisu-task', title: internal.title }
       return { role: 'reflection', sessionId, preset: 'arisu-task', title: internal.title }
     }
     return undefined
@@ -592,6 +596,7 @@ export class SessionManager {
           }
           if (currentRole.role === 'curator') return buildCuratorInstructions(this.host.skills)
           if (currentRole.role === 'assembler') return buildAssemblerInstructions()
+          if (currentRole.role === 'router') return buildMainTriageInstructions()
           return buildReflectionInstructions()
         },
       }),
@@ -635,6 +640,12 @@ export class SessionManager {
     if (role.role === 'reflection' || role.role === 'curator' || role.role === 'assembler') {
       register(
         () => agentCtx.tools.restrict({ allow: ['read', 'glob', 'grep', 'skill'] }),
+        'tool restriction',
+      )
+    }
+    if (role.role === 'router') {
+      register(
+        () => agentCtx.tools.restrict({ allow: [] }),
         'tool restriction',
       )
     }
@@ -728,6 +739,13 @@ export class SessionManager {
           state.telegramChats.add(pending.chatId)
           const correction = pending.correction || looksLikeCorrection(pending.text || text)
           if (correction) state.correctionDetected = true
+        }
+        let stamped = false
+        this.host.state.mutate(data => {
+          stamped = stampRecentRouteTurn(data, rpcId, turnNumber)
+        })
+        if (stamped) {
+          void this.host.state.save().catch(() => {})
         }
       }
       return

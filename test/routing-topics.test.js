@@ -11,7 +11,7 @@ import { TopicRouter } from '../lib/topics.js'
 import { chooseRoute, scoreTaskForMessage } from '../lib/routing.js'
 import { computeForkPlan, findForkBoundaryBefore, parseTurnSelection, parseTurns } from '../lib/sessionLog.js'
 
-async function setup() {
+async function setup(triage) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arisu-routing-'))
   const config = defaultConfig()
   config.stateDir = dir
@@ -98,7 +98,7 @@ async function setup() {
       return { ok: true, moved_turns: [1, 2], new_main_session_id: 'session-main-new' }
     },
   }
-  const router = new TopicRouter({ config, state, logger, sessions, tasks, compactor })
+  const router = new TopicRouter({ config, state, logger, sessions, tasks, compactor, ...(triage ? { triage } : {}) })
   return {
     dir, config, state, logger, sessions, tasks, router, compactor,
     taskPrompts, mainPrompts, suppressed, transcripts, currentTurns, rewindCalls, offloadCalls, offloadMovesCalls,
@@ -352,4 +352,98 @@ test('parseTurnSelection normalizes turn ranges and computeForkPlan allows a ful
   assert.equal(all.keptTurnCount, 0)
   assert.equal(all.droppedTurns.length, 2)
   assert.throws(() => computeForkPlan(events, 3), /只有 2 个回合/)
+})
+
+test('main intake triage continues an offload anchor without entering main', async () => {
+  let triagedTask
+  const triageCalls = []
+  const triage = {
+    route: async (text) => {
+      triageCalls.push(text)
+      if (!triagedTask) return undefined
+      return {
+        task: triagedTask,
+        anchor: {
+          id: 'of-test-1',
+          at: Date.now(),
+          taskId: triagedTask.id,
+          sessionId: triagedTask.sessionId,
+          sourceSessionId: 'session-main-test',
+          turns: [2],
+          userText: '帮我跟进那个快递',
+          assistantText: '已经在查了',
+          kind: 'offload',
+        },
+        confidence: 0.91,
+      }
+    },
+  }
+  const {
+    state, tasks, router, taskPrompts, mainPrompts,
+  } = await setup(triage)
+  const created = await tasks.createTopic({
+    title: '快递查询',
+    description: '跟进一个包裹',
+    keywords: ['顺丰单号'],
+  })
+  const task = created.task
+  triagedTask = task
+  const requestId = 'telegram:100:21'
+  const outcome = await router.routeInbound({
+    chatId: '100', userId: 'u', text: '那就继续吧', messageId: 21, requestId,
+  })
+  assert.equal(outcome.target, 'task')
+  assert.equal(outcome.taskId, task.id)
+  assert.equal(outcome.anchorId, 'of-test-1')
+  assert.match(outcome.reason, /triage:of-test-1/)
+  assert.deepEqual(triageCalls, ['那就继续吧'])
+  const sent = taskPrompts.find(prompt => prompt.requestId === requestId)
+  assert.ok(sent)
+  assert.match(sent.text, /主会话入口续问/)
+  assert.match(sent.text, /帮我跟进那个快递/)
+  assert.match(sent.text, /已经在查了/)
+  assert.match(sent.text, /那就继续吧/)
+  assert.equal(mainPrompts.some(prompt => prompt.requestId === requestId), false)
+  assert.equal(state.data.routing.recentRoutes['100:21'].taskId, task.id)
+  assert.equal(state.data.routing.recentRoutes['100:21'].role, 'task')
+})
+
+test('main intake triage falls back to main when it is unsure or errors', async () => {
+  let mode = 'main'
+  const triage = {
+    route: async () => {
+      if (mode === 'error') throw new Error('triage exploded')
+      return undefined
+    },
+  }
+  const { router, mainPrompts } = await setup(triage)
+  const first = await router.routeInbound({
+    chatId: '100', userId: 'u', text: '这是一条新的随聊消息', messageId: 31, requestId: 'telegram:100:31',
+  })
+  assert.equal(first.target, 'main')
+  assert.ok(mainPrompts.some(prompt => prompt.requestId === 'telegram:100:31'))
+  mode = 'error'
+  const second = await router.routeInbound({
+    chatId: '100', userId: 'u', text: '另一条完全不相关的新消息', messageId: 32, requestId: 'telegram:100:32',
+  })
+  assert.equal(second.target, 'main')
+  assert.ok(mainPrompts.some(prompt => prompt.requestId === 'telegram:100:32'))
+})
+
+test('an explicit reply to a main message is authoritative and skips triage', async () => {
+  let triageCalls = 0
+  const triage = { route: async () => { triageCalls += 1; return undefined } }
+  const { state, router, mainPrompts } = await setup(triage)
+  state.mutate(data => {
+    data.routing.recentRoutes['100:50'] = {
+      sessionId: data.roleSessions.main, role: 'main', at: Date.now(),
+    }
+  })
+  const outcome = await router.routeInbound({
+    chatId: '100', userId: 'u', text: '接着刚才那个继续', messageId: 51,
+    requestId: 'telegram:100:51', replyToMessageId: 50,
+  })
+  assert.equal(outcome.target, 'main')
+  assert.equal(triageCalls, 0)
+  assert.ok(mainPrompts.some(prompt => prompt.requestId === 'telegram:100:51'))
 })

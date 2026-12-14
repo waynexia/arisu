@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { Logger } from '../lib/logger.js'
-import { StateStore } from '../lib/state.js'
+import { StateStore, addRecentRoute } from '../lib/state.js'
 import { defaultConfig } from '../lib/config.js'
 import { TaskManager } from '../lib/tasks.js'
 import { MainCompactor } from '../lib/compaction.js'
@@ -159,6 +159,46 @@ test('MainCompactor offloads main tail into a topic session, forks main, and ref
   assert.deepEqual(sessions.suppressed, ['session-main-fork-1'])
 })
 
+test('offloadFromMain records an offload anchor and retargets replies from the moved turn', async () => {
+  const { config, logger, state } = await setupBase('arisu-anchor-')
+  const sessions = makeSessionsStub({ state })
+  const tasks = makeTasks({ config, logger, state, sessions })
+  const reflection = { assembleMainContext: async () => '' }
+  const compactor = new MainCompactor({ config, state, logger, sessions, tasks, reflection })
+  state.mutate(data => {
+    addRecentRoute(data, '100:101', { sessionId: 'session-main-test', role: 'main', at: Date.now(), turn: 1 })
+    addRecentRoute(data, '100:102', { sessionId: 'session-main-test', role: 'main', at: Date.now(), turn: 2 })
+  })
+  const result = await compactor.offloadFromMain({
+    title: '快递跟进',
+    description: '跟进快递',
+    keywords: ['快递'],
+    dropTurns: 1,
+    callerSessionId: 'session-main-test',
+    assemble: false,
+    deliverReply: false,
+  })
+  assert.equal(state.data.routing.offloads.length, 1)
+  const anchor = state.data.routing.offloads[0]
+  assert.equal(result.offload_anchor_id, anchor.id)
+  assert.equal(anchor.taskId, result.topic_id)
+  assert.equal(anchor.sessionId, result.session_id)
+  assert.equal(anchor.sourceSessionId, 'session-main-test')
+  assert.equal(anchor.newMainSessionId, result.new_main_session_id)
+  assert.equal(anchor.kind, 'offload')
+  assert.equal(anchor.atSeq, 3)
+  assert.deepEqual(anchor.turns, [2])
+  assert.match(anchor.userText, /帮我继续跟进快递/)
+  assert.match(anchor.assistantText, /正在查询/)
+  const movedRoute = state.data.routing.recentRoutes['100:102']
+  assert.equal(movedRoute.role, 'task')
+  assert.equal(movedRoute.taskId, result.topic_id)
+  assert.equal(movedRoute.sessionId, result.session_id)
+  const keptRoute = state.data.routing.recentRoutes['100:101']
+  assert.equal(keptRoute.role, 'main')
+  assert.equal(keptRoute.sessionId, 'session-main-test')
+})
+
 test('ReflectionManager idle reflection saves topic summary and assembler returns handoff', async () => {
   const { config, logger, state } = await setupBase('arisu-reflect2-')
   let counter = 0
@@ -284,6 +324,11 @@ function batchEvents() {
 
 test('MainCompactor offloadMovesFromMain archives arbitrary turns into existing and new topics and forks main fully', async () => {
   const { config, logger, state } = await setupBase('arisu-moves-')
+  state.mutate(data => {
+    addRecentRoute(data, '100:201', { sessionId: 'session-main-test', role: 'main', at: 1, turn: 1 })
+    addRecentRoute(data, '100:202', { sessionId: 'session-main-test', role: 'main', at: 2, turn: 3 })
+    addRecentRoute(data, '100:203', { sessionId: 'session-main-test', role: 'main', at: 3, turn: 5 })
+  })
   await state.update(data => {
     data.tasks['t-train'] = {
       id: 't-train', sessionId: 'session-train', title: '蹲周六杭沪高铁票', prompt: 'p', kind: 'scheduled',
@@ -336,6 +381,21 @@ test('MainCompactor offloadMovesFromMain archives arbitrary turns into existing 
   const importMove = result.moves.find(m => !m.created)
   assert.equal(importMove.topic_id, 't-train')
   assert.equal(importMove.session_id, 'session-train')
+  // Every move leaves a message-level offload anchor, and replies to messages
+  // from moved turns follow the content into its topic session.
+  assert.equal(result.offload_anchor_ids.length, 2)
+  assert.equal(state.data.routing.offloads.length, 2)
+  const movedAnchor = state.data.routing.offloads.find(anchor => anchor.taskId === created.topic_id)
+  assert.ok(movedAnchor)
+  assert.deepEqual(movedAnchor.turns, [1, 2])
+  assert.match(movedAnchor.userText, /买建行刷刷乐/)
+  assert.equal(state.data.routing.recentRoutes['100:201'].taskId, created.topic_id)
+  assert.equal(state.data.routing.recentRoutes['100:201'].sessionId, created.session_id)
+  assert.equal(state.data.routing.recentRoutes['100:202'].taskId, 't-train')
+  assert.equal(state.data.routing.recentRoutes['100:202'].sessionId, 'session-train')
+  // Turn 5 was dropped unassigned, so its old-main route stays untouched.
+  assert.equal(state.data.routing.recentRoutes['100:203'].role, 'main')
+  assert.equal(state.data.routing.recentRoutes['100:203'].sessionId, 'session-main-test')
   assert.equal(state.data.tasks['t-train'].sessionId, 'session-train')
   const newPrompt = sessions.prompts.find(p => p.sessionId === created.session_id)
   assert.ok(newPrompt)

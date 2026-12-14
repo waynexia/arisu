@@ -1,4 +1,4 @@
-export type ManagedRole = 'main' | 'task' | 'reflection' | 'curator' | 'assembler'
+export type ManagedRole = 'main' | 'task' | 'reflection' | 'curator' | 'assembler' | 'router'
 
 export type PluginLogger = {
   info?: (...args: unknown[]) => void
@@ -119,6 +119,14 @@ export interface RoutingConfig {
   autoRoute: boolean
   autoRouteThreshold: number
   autoRouteMargin: number
+  /** Run the lightweight continuation check before a message enters the main session. */
+  mainTriage: boolean
+  /** Minimum classifier confidence (0-1) required to take a message out of main. */
+  mainTriageMinConfidence: number
+  /** Maximum time to wait for the router session before falling back to main. */
+  mainTriageTimeoutSeconds: number
+  /** Maximum number of offload anchors included in one router prompt. */
+  mainTriageMaxAnchors: number
 }
 
 export interface LifecycleConfig {
@@ -180,7 +188,7 @@ export interface TaskRecord {
 }
 
 export interface InternalSessionRecord {
-  role: 'reflection' | 'curator' | 'assembler'
+  role: 'reflection' | 'curator' | 'assembler' | 'router'
   title: string
   createdAt: number
   parentSessionId?: string
@@ -216,6 +224,12 @@ export interface StateData {
     manualSetAt?: number
     /** Latest Telegram message id per chat mapped back to a managed session (for reply-to routing). */
     recentRoutes: Record<string, TelegramMessageRoute>
+    /**
+     * Message-level anchors for content that left the main session. The main
+     * intake router uses them to recognise follow-ups that should never enter
+     * the main session.
+     */
+    offloads: OffloadAnchor[]
   }
   lifecycle: {
     lastSweepAt?: number
@@ -233,6 +247,34 @@ export interface TelegramMessageRoute {
   role: 'main' | 'task'
   taskId?: string
   at: number
+  /** Main-session turn that produced this message, when known. */
+  turn?: number
+  /** Prompt request id for an inbound user message, used to stamp its turn. */
+  requestId?: string
+}
+
+/**
+ * A compact record of main-session turns moved into a topic/task session.
+ * It is both a reply-routing anchor and the candidate list for the lightweight
+ * main-intake classifier.
+ */
+export interface OffloadAnchor {
+  id: string
+  at: number
+  /** Topic/task that now owns the offloaded content. */
+  taskId: string
+  sessionId: string
+  /** Old main session from which the turns were moved. */
+  sourceSessionId: string
+  /** Main session that replaced the source after the fork, when known. */
+  newMainSessionId?: string
+  atSeq?: number
+  /** 1-based main-session turn numbers covered by this anchor. */
+  turns: number[]
+  /** Compact excerpts of the offloaded user and assistant text. */
+  userText: string
+  assistantText?: string
+  kind: 'offload' | 'offload_batch' | 'route'
 }
 
 export interface MainHandoff {

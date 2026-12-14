@@ -6,6 +6,7 @@ import type { TaskManager } from './tasks.js'
 import type { ReflectionManager } from './reflection.js'
 import { buildTopicDirectorySection, buildTopicOffloadPrompt, buildHistoryImportPrompt } from './prompts.js'
 import { computeForkPlan, findForkBoundaryBefore, formatTurnTranscript, parseTurnSelection, parseTurns, type ParsedTurn } from './sessionLog.js'
+import { migrateReplyRoutesAfterOffload, recordOffloadAnchor } from './offloads.js'
 import { errorMessage, randomId, truncate } from './util.js'
 
 export interface MainCompactorHost {
@@ -201,6 +202,23 @@ export class MainCompactor {
       '请继续保持主会话聚焦；已有话题/任务都列在上方会话目录中。',
     ].join('\n')
     this.setHandoff(deterministicHandoff, fork.oldSessionId, fork.newSessionId, [topicDraft.task.id])
+    let anchorId: string | undefined
+    this.host.state.mutate(data => {
+      anchorId = recordOffloadAnchor(data, {
+        taskId: topicDraft.task.id,
+        sessionId: topicDraft.sessionId!,
+        sourceSessionId,
+        newMainSessionId: fork.newSessionId,
+        atSeq: plan.atSeq,
+        turns: plan.droppedTurns,
+        kind: 'offload',
+      }).id
+      migrateReplyRoutesAfterOffload(data, fork.oldSessionId, [{
+        taskId: topicDraft.task.id,
+        sessionId: topicDraft.sessionId!,
+        turns: plan.droppedTurns,
+      }])
+    })
     await this.host.state.save().catch(() => {})
 
     const prompt = buildTopicOffloadPrompt({
@@ -260,6 +278,7 @@ export class MainCompactor {
       dropped_turns: plan.droppedTurns.length,
       transcript_excerpt: truncate(plan.transcript, 1500),
       handoff: deterministicHandoff,
+      offload_anchor_id: anchorId,
       ...(deliveryError ? { delivery_error: deliveryError } : {}),
     }
   }
@@ -516,6 +535,32 @@ export class MainCompactor {
     }
     const deterministicHandoff = deterministicLines.join('\n')
     this.setHandoff(deterministicHandoff, fork.oldSessionId, fork.newSessionId, topicIds)
+    const anchorIds: string[] = []
+    this.host.state.mutate(data => {
+      for (const move of resolved) {
+        if (!move.taskId || !move.sessionId) continue
+        anchorIds.push(recordOffloadAnchor(data, {
+          taskId: move.taskId,
+          sessionId: move.sessionId,
+          sourceSessionId,
+          newMainSessionId: fork.newSessionId,
+          atSeq,
+          turns: move.turns,
+          kind: 'offload_batch',
+        }).id)
+      }
+      migrateReplyRoutesAfterOffload(
+        data,
+        fork.oldSessionId,
+        resolved
+          .filter(move => move.taskId && move.sessionId)
+          .map(move => ({
+            taskId: move.taskId!,
+            sessionId: move.sessionId!,
+            turns: move.turns,
+          })),
+      )
+    })
     await this.host.state.save().catch(() => {})
 
     this.host.logger.appendJsonl('compaction.jsonl', {
@@ -572,6 +617,7 @@ export class MainCompactor {
         topic_id: schedule.topicId,
         session_id: schedule.sessionId,
       })),
+      offload_anchor_ids: anchorIds,
       handoff: deterministicHandoff,
     }
   }
@@ -599,6 +645,28 @@ export class MainCompactor {
       '已有话题/任务都列在上方会话目录中。',
     ].join('\n')
     this.setHandoff(summary, fork.oldSessionId, fork.newSessionId, input.topicIds ?? [])
+    let anchorId: string | undefined
+    if (plan.droppedTurns.length > 0 && input.topicIds?.length === 1) {
+      const target = this.host.tasks.findByReference(input.topicIds[0]!)
+      if (target?.sessionId) {
+        this.host.state.mutate(data => {
+          anchorId = recordOffloadAnchor(data, {
+            taskId: target.id,
+            sessionId: target.sessionId!,
+            sourceSessionId,
+            newMainSessionId: fork.newSessionId,
+            atSeq: plan.atSeq,
+            turns: plan.droppedTurns,
+            kind: 'route',
+          }).id
+          migrateReplyRoutesAfterOffload(data, fork.oldSessionId, [{
+            taskId: target.id,
+            sessionId: target.sessionId!,
+            turns: plan.droppedTurns,
+          }])
+        })
+      }
+    }
     await this.host.state.save().catch(() => {})
     if (input.suppressReply !== false && input.callerSessionId) {
       this.host.sessions.suppressCurrentTurnReply(input.callerSessionId)
@@ -627,6 +695,7 @@ export class MainCompactor {
       at_seq: plan.atSeq,
       dropped_turns: plan.droppedTurns.length,
       transcript_excerpt: truncate(plan.transcript, 1500),
+      ...(anchorId ? { offload_anchor_id: anchorId } : {}),
       handoff: summary,
     }
   }

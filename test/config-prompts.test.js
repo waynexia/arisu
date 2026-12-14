@@ -12,6 +12,9 @@ import {
   buildTopicDirectorySection,
   buildMainMaintenancePrompt,
   buildHistoryImportPrompt,
+  buildMainTriageInstructions,
+  buildMainTriagePrompt,
+  buildOffloadContinuationPrompt,
 } from '../lib/prompts.js'
 
 test('loadConfig merges config file and plugin config with expanded paths', async () => {
@@ -51,13 +54,25 @@ test('loadConfig normalizes routing and lifecycle defaults', async () => {
   fs.writeFileSync(file, JSON.stringify({
     cwd: dir,
     stateDir: path.join(dir, 'state'),
-    routing: { autoRoute: false, autoRouteThreshold: 2, autoRouteMargin: -1 },
+    routing: {
+      autoRoute: false,
+      autoRouteThreshold: 2,
+      autoRouteMargin: -1,
+      mainTriage: false,
+      mainTriageMinConfidence: 2,
+      mainTriageTimeoutSeconds: 0,
+      mainTriageMaxAnchors: 0,
+    },
     lifecycle: { idleHours: 0.01, maxContinueDays: 0.1, sweepIntervalMinutes: 0.1, mainIdleMaintenance: false },
   }))
   const { config } = await loadConfig({ configFile: file })
   assert.equal(config.routing.autoRoute, false)
   assert.equal(config.routing.autoRouteThreshold, 1)
   assert.equal(config.routing.autoRouteMargin, 0)
+  assert.equal(config.routing.mainTriage, false)
+  assert.equal(config.routing.mainTriageMinConfidence, 1)
+  assert.equal(config.routing.mainTriageTimeoutSeconds, 1)
+  assert.equal(config.routing.mainTriageMaxAnchors, 1)
   assert.equal(config.lifecycle.idleHours, 0.1)
   assert.equal(config.lifecycle.maxContinueDays, 0.5)
   assert.equal(config.lifecycle.sweepIntervalMinutes, 1)
@@ -121,4 +136,37 @@ test('prompts expose routing instructions, topic directory and handoff summary',
   assert.match(section, /价格 1800 元/)
   assert.match(section, /手动/)
   assert.match(section, /交接内容/)
+})
+
+test('triage and continuation prompts carry the specific offload anchor', () => {
+  const now = 1_000_000
+  const task = {
+    id: 't-1', sessionId: 'session-1', title: '快递查询', prompt: 'p', kind: 'topic', status: 'active',
+    createdAt: now, updatedAt: now, scheduleIds: [], keywords: ['快递'], summary: '在途',
+  }
+  const anchor = {
+    id: 'of-1', at: now - 60_000, taskId: 't-1', sessionId: 'session-1', sourceSessionId: 'session-main',
+    turns: [2], userText: '帮我跟进那个快递', assistantText: '已经在查了', kind: 'offload',
+  }
+  const instructions = buildMainTriageInstructions()
+  assert.match(instructions, /只输出一行 JSON/)
+  assert.match(instructions, /返回 main/)
+  const triagePrompt = buildMainTriagePrompt({
+    message: '后来怎么样？',
+    candidates: [{ anchor, task }],
+    now,
+  })
+  assert.match(triagePrompt, /后来怎么样？/)
+  assert.match(triagePrompt, /offload:of-1/)
+  assert.match(triagePrompt, /帮我跟进那个快递/)
+  assert.match(triagePrompt, /1 分钟前 offload/)
+  const continuation = buildOffloadContinuationPrompt({
+    anchor,
+    task,
+    message: '后来怎么样？',
+  })
+  assert.match(continuation, /主会话入口续问/)
+  assert.match(continuation, /offload 锚点 of-1/)
+  assert.match(continuation, /帮我跟进那个快递/)
+  assert.match(continuation, /后来怎么样？/)
 })

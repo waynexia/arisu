@@ -45,6 +45,10 @@ function defaultConfig(): ArisuConfig {
       autoRoute: true,
       autoRouteThreshold: 0.55,
       autoRouteMargin: 0.15,
+      mainTriage: true,
+      mainTriageMinConfidence: 0.6,
+      mainTriageTimeoutSeconds: 15,
+      mainTriageMaxAnchors: 12,
     },
     lifecycle: {
       idleHours: 6,
@@ -101,6 +105,10 @@ function normalizeConfig(raw: unknown, base: ArisuConfig): ArisuConfig {
       autoRoute: routing?.autoRoute !== false,
       autoRouteThreshold: clampNumber(routing?.autoRouteThreshold, 0.55, 0, 1),
       autoRouteMargin: clampNumber(routing?.autoRouteMargin, 0.15, 0, 1),
+      mainTriage: routing?.mainTriage !== false,
+      mainTriageMinConfidence: clampNumber(routing?.mainTriageMinConfidence, 0.6, 0, 1),
+      mainTriageTimeoutSeconds: clampNumber(routing?.mainTriageTimeoutSeconds, 15, 1, 120),
+      mainTriageMaxAnchors: clampInt(routing?.mainTriageMaxAnchors, 12, 1, 30),
     },
     lifecycle: {
       idleHours: clampNumber(lifecycle?.idleHours, 6, 0.1, 168),

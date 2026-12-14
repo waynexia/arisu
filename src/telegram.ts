@@ -347,6 +347,8 @@ export interface TelegramSendMeta {
   sessionId?: string
   taskId?: string
   role?: 'main' | 'task'
+  /** Originating main/task turn, used to migrate replies after a main fork. */
+  turn?: number
 }
 
 export class TelegramGateway {

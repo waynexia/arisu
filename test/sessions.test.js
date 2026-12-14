@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { Logger } from '../lib/logger.js'
-import { StateStore } from '../lib/state.js'
+import { StateStore, addRecentRoute } from '../lib/state.js'
 import { defaultConfig } from '../lib/config.js'
 import { SessionManager } from '../lib/sessions.js'
 
@@ -214,4 +214,27 @@ test('SessionManager flags history-import turns in TurnInfo', async () => {
   await new Promise(resolve => setTimeout(resolve, 0))
   assert.equal(ended.length, 2)
   assert.equal(ended[1].historyImport, false)
+})
+
+test('SessionManager stamps the turn number on the inbound Telegram reply route', async () => {
+  const { state, sessions } = await setup()
+  const main = await sessions.ensureMainSession(1)
+  const requestId = 'telegram:1:2'
+  state.mutate(data => {
+    addRecentRoute(data, '1:2', {
+      sessionId: main.sessionId, role: 'main', at: Date.now(), requestId,
+    })
+  })
+  await sessions.deliverTelegramMessageTo(main.sessionId, {
+    chatId: '1', userId: 'u', messageId: 2, text: '普通消息', requestId, correction: false,
+  })
+  sessions.handleSessionEvent({ id: main.sessionId }, { type: 'turn/start', data: { turn: 1 } })
+  sessions.handleSessionEvent({ id: main.sessionId }, {
+    type: 'user/message',
+    data: { turn: 1, source: { rpcId: requestId }, content: [{ type: 'text', text: '普通消息' }] },
+  })
+  assert.equal(state.data.routing.recentRoutes['1:2'].turn, 1)
+  assert.equal(state.data.routing.recentRoutes['1:2'].requestId, undefined)
+  sessions.handleSessionEvent({ id: main.sessionId }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await new Promise(resolve => setTimeout(resolve, 0))
 })

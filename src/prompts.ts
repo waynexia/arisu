@@ -1,4 +1,4 @@
-import type { ArisuConfig, MainHandoff, TaskRecord } from './types.js'
+import type { ArisuConfig, MainHandoff, OffloadAnchor, TaskRecord } from './types.js'
 import type { MemoryStore, SkillStore } from './experience.js'
 import { truncate } from './util.js'
 
@@ -15,6 +15,7 @@ export function buildMainInstructions(config: ArisuConfig): string {
 会话路由（核心）：
 - 每个具体任务/话题都应有一个独立的 DSH 会话；系统提示中的「话题/任务会话目录」列出已有会话及其 session id、关键词和摘要。
 - 插件会把明显匹配已有话题的消息直接路由给对应会话，并在 5 天规则下自动改用新会话+旧会话参考上下文；没能确定路由的消息才到你这里。
+- 在消息真正进入你之前，插件还会用轻量续问路由判断它是否在接着某段已经 offload 的内容继续说；高置信命中时会直接续到对应话题会话，不会进入你。若消息仍到了你这里且确实属于目录中的已有会话，仍按下面的规则转交。
 - 如果消息属于目录中的已有会话：调用 arisu_topic_send 把消息转交（message 可省略，默认当前用户消息），不要在主会话里展开该话题的细节。插件会把该会话的回复发回 Telegram，并默认把你的主会话回退（rewind）到正确路由前的状态。
 - 如果是新的明确话题：调用 arisu_topic_create 创建话题会话（填写清晰的 title、description、distinctive keywords 和 initial_message）。日常持续对话/任务用 topic；只需后台跑一次并回报的繁琐任务仍可用 arisu_task_start；周期任务用 arisu_schedule_create。
 - 如果一两句话还不确定属于哪个话题、或者只是随口一提：可以暂时在主会话处理；等到话题明晰后，把它移出主会话——单个最新话题用 arisu_offload_topic，多个混在一起的旧话题用 arisu_offload_topics 批量归档。两者都会用 DSH fork 回退主会话，切换后的主会话只保留话题目录和主会话交接摘要。
@@ -50,6 +51,7 @@ export function buildTaskInstructions(config: ArisuConfig, task: TaskRecord): st
 - 当话题范围、关键事实或结论发生变化时，调用 arisu_topic_update 更新 summary 和 keywords，帮助插件继续准确路由。
 - 超过 6 小时没有用户新消息时，系统会自动做一次总结复盘；这不是结束，5 天内有新消息仍会继续这里。
 - 收到 "[主会话历史归档]" 时：它只是并入本话题的既往对话记录，不需要重新执行其中的请求，不要向用户或主会话发消息，也不要调用 arisu_report / arisu_notify；安静吸收为上下文即可。
+- 收到 "[主会话入口续问" 时：这是插件在进入主会话之前，把一条原本要发给主会话的消息直接续接到本话题。接着其中标注的那段已 offload 内容回应用户的新消息即可，不要重新执行旧内容，也不要把细节带回主会话。
 - 如发现可复用的长期偏好或流程经验，可以更新记忆或技能；保持简短。`
   }
   return `你是 Arisu 派生的独立任务会话（${task.kind === 'scheduled' ? '周期任务' : '一次性任务'}：${task.title}，task_id=${task.id}）。
@@ -75,6 +77,69 @@ export function buildReflectionInstructions(): string {
 - 只保存有长期价值、下次能减少返工的内容；保持简洁，遵守字数上限；先 view/list 查看现有内容，避免重复。
 - 没有值得保存的内容就不要修改，最后简短说明“无更新”。
 - 修改完成后用一段简短文字总结改动即可，不要输出给用户的话。`
+}
+
+/** System prompt for the tiny, tool-less session that classifies main-bound follow-ups. */
+export function buildMainTriageInstructions(): string {
+  return `你是 Arisu 的主会话入口续问路由判定器。你只判断一条新消息是否在接着某段已经从主会话 offload 到话题会话的内容继续；不执行任务、不回复用户、不调用工具。
+输入会给出一条待判定消息和若干「已 offload 候选」（编号、话题标题、当时用户消息、当时你的回复）。
+判定规则：
+- 只有新消息明确是在追问、补充、修改、确认或继续某一个候选锚点的内容时，才返回该锚点的 id。
+- 只是出现相同关键词、或可能与某个话题有关，但更自然是一个新请求时，不要选中它。
+- 指代不清（例如“那个呢”）、同时像多个候选、或只是在延续主会话里尚未 offload 的内容时，返回 main。
+- 全新话题、闲聊、普通新请求一律返回 main。
+只输出一行 JSON，不要 Markdown，不要解释。格式：
+{"target":"main","confidence":0.0}
+或
+{"target":"offload:<候选锚点 id>","confidence":0.0}
+confidence 是 0 到 1 的数字，表示你对该判定的把握。`
+}
+
+function relativeMinutes(now: number, at: number): string {
+  const minutes = Math.max(0, Math.round((now - at) / 60_000))
+  if (minutes < 1) return '刚刚'
+  if (minutes < 120) return `${minutes} 分钟前`
+  const hours = Math.round(minutes / 60)
+  if (hours < 48) return `${hours} 小时前`
+  return `${Math.round(hours / 24)} 天前`
+}
+
+export function buildMainTriagePrompt(input: {
+  message: string
+  candidates: Array<{ anchor: OffloadAnchor; task: TaskRecord }>
+  now?: number
+}): string {
+  const now = input.now ?? Date.now()
+  const lines: string[] = [
+    '[待判定的新消息]',
+    input.message,
+    '',
+    '[已 offload 候选]',
+  ]
+  for (const { anchor, task } of input.candidates) {
+    lines.push(`- offload:${anchor.id}｜话题「${task.title}」｜${relativeMinutes(now, anchor.at)} offload｜原主会话回合 ${anchor.turns.join(', ') || '未知'}`)
+    if (anchor.userText) lines.push(`  当时用户：${truncate(anchor.userText.replace(/\s+/g, ' '), 260)}`)
+    if (anchor.assistantText) lines.push(`  当时 Arisu：${truncate(anchor.assistantText.replace(/\s+/g, ' '), 180)}`)
+  }
+  lines.push('', '请按系统要求只输出一行 JSON。')
+  return lines.join('\n')
+}
+
+export function buildOffloadContinuationPrompt(input: {
+  anchor: OffloadAnchor
+  task: TaskRecord
+  message: string
+}): string {
+  return `[主会话入口续问 · 已 offload 内容]
+入口路由器判断：用户这条新消息是在接着之前已经从主会话 offload 到本会话的内容继续（offload 锚点 ${input.anchor.id}）。
+- 话题：${input.task.title}
+- 当时被移出的主会话回合：${input.anchor.turns.join(', ') || '未知'}
+- 当时用户消息：${truncate(input.anchor.userText.replace(/\s+/g, ' '), 500) || '（无）'}
+${input.anchor.assistantText ? `- 当时你的回复：${truncate(input.anchor.assistantText.replace(/\s+/g, ' '), 400)}\n` : ''}
+不要重新执行旧内容；请直接接着上面这段内容回应用户的新消息。如果发现其实不是在续接，就按普通新消息自然处理。
+
+[用户新消息]
+${input.message}`
 }
 
 export function buildAssemblerInstructions(): string {

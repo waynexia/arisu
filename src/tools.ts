@@ -477,6 +477,8 @@ export function buildTools(deps: ToolsDeps): (role: RoleDescriptor) => ToolDefin
       if (role.task.kind === 'topic') return taskTools(deps, { id: role.task.id, kind: 'topic' })
       return taskTools(deps, { id: role.task.id, kind: role.task.kind })
     }
+    // Internal routing sessions must only emit a decision; they never act.
+    if (role.role === 'router') return []
     return memoryTools(deps)
   }
 }
