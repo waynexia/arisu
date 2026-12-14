@@ -23,6 +23,39 @@ import { errorMessage, pickTextBlocks, sleep } from './util.js'
 import { buildSessionTranscript, type SessionEventLike } from './sessionLog.js'
 import { stampRecentRouteTurn } from './state.js'
 
+type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access'
+type ApprovalPolicy = 'ask' | 'never'
+
+/**
+ * Session-level permission state is folded from log-only events, so a fork
+ * only inherits changes that happened before its cut. Capture the effective
+ * state of the old main before forking so the new main can inherit it too.
+ */
+interface PermissionSnapshot {
+  /** Effective preset reported by DSH (`custom` means the knob values below). */
+  currentPreset?: string
+  /** Last recorded preset event, used when the preset service is unavailable. */
+  recordedPreset?: string
+  sandbox?: SandboxMode
+  approval?: ApprovalPolicy
+}
+
+interface ModelSelectionSnapshot {
+  provider: string
+  model: string
+  reasoningEffort?: string
+}
+
+function asSandboxMode(value: unknown): SandboxMode | undefined {
+  return value === 'read-only' || value === 'workspace-write' || value === 'danger-full-access'
+    ? value
+    : undefined
+}
+
+function asApprovalPolicy(value: unknown): ApprovalPolicy | undefined {
+  return value === 'ask' || value === 'never' ? value : undefined
+}
+
 export type RoleDescriptor =
   | { role: 'main'; sessionId: string; preset: 'arisu-main'; title: string; retired?: boolean }
   | { role: 'task'; sessionId: string; preset: 'arisu-task'; task: TaskRecord }
@@ -177,7 +210,12 @@ export class SessionManager {
     return agent
   }
 
-  private async applyPermission(agent: any): Promise<void> {
+  /**
+   * Give a brand-new managed session the unattended default. Existing and
+   * forked sessions have their own recorded permission state and must not be
+   * overwritten here: the user may have chosen a different permission preset.
+   */
+  private async applyDefaultPermission(agent: any): Promise<void> {
     try {
       this.ctx.permissionPresets?.set(agent.session, 'danger-full-access')
     } catch (error) {
@@ -187,6 +225,158 @@ export class SessionManager {
       } catch (nested) {
         this.host.logger.warn(`设置 approval=never 也失败：${errorMessage(nested)}`)
       }
+    }
+  }
+
+  /** Read the old main's effective permission state before forking it. */
+  private async capturePermissionSnapshot(session: any, sessionId: string): Promise<PermissionSnapshot | undefined> {
+    const snapshot: PermissionSnapshot = {}
+    if (session && typeof this.ctx.permissionPresets?.current === 'function') {
+      try {
+        const current = this.ctx.permissionPresets.current(session)
+        if (typeof current === 'string' && current) snapshot.currentPreset = current
+      } catch (error) {
+        this.host.logger.warn(`读取旧主会话的权限预设失败：${errorMessage(error)}`)
+      }
+    }
+
+    let events: SessionEventLike[] | undefined
+    try {
+      events = await this.readSessionEvents(sessionId)
+    } catch (error) {
+      this.host.logger.warn(`读取旧主会话的权限事件失败：${errorMessage(error)}`)
+    }
+    for (const event of events ?? []) {
+      const data = (event as any).data ?? {}
+      if (event.type === 'permission/preset' && typeof data.preset === 'string') {
+        snapshot.recordedPreset = data.preset
+      } else if (event.type === 'sandbox/mode') {
+        const mode = asSandboxMode(data.mode)
+        if (mode) snapshot.sandbox = mode
+      } else if (event.type === 'approval/policy') {
+        const policy = asApprovalPolicy(data.policy)
+        if (policy) snapshot.approval = policy
+      }
+    }
+
+    // Fall back to the services when no readable event snapshot is available.
+    if (session && !snapshot.sandbox) {
+      try {
+        const mode = asSandboxMode(this.ctx.sandboxPolicy?.overrideOf?.(session))
+        if (mode) snapshot.sandbox = mode
+      } catch (error) {
+        this.host.logger.warn(`读取旧主会话的沙箱模式失败：${errorMessage(error)}`)
+      }
+    }
+    if (session && !snapshot.approval) {
+      try {
+        const policy = asApprovalPolicy(this.ctx.approval?.overrideOf?.(session))
+        if (policy) snapshot.approval = policy
+      } catch (error) {
+        this.host.logger.warn(`读取旧主会话的审批策略失败：${errorMessage(error)}`)
+      }
+    }
+    return snapshot.currentPreset || snapshot.recordedPreset || snapshot.sandbox || snapshot.approval
+      ? snapshot
+      : undefined
+  }
+
+  /**
+   * Copy the captured permission state into the forked main without injecting
+   * a user-visible "policy changed" message. For named presets the DSH preset
+   * service keeps the preset identity (including shared bundles) correct via
+   * its canonical setters; `custom` states are restored as raw knob events.
+   */
+  private async inheritPermission(agent: any, snapshot: PermissionSnapshot | undefined): Promise<void> {
+    const session = agent?.session
+    if (!snapshot || !session) return
+    // Without an authoritative `current()` read, copying the recorded preset
+    // could override knob changes made after that preset was selected. Prefer
+    // the explicit sandbox/approval events in that case.
+    const preset = snapshot.currentPreset
+      ?? (snapshot.sandbox === undefined && snapshot.approval === undefined ? snapshot.recordedPreset : undefined)
+    if (preset && preset !== 'custom' && typeof this.ctx.permissionPresets?.set === 'function') {
+      try {
+        this.ctx.permissionPresets.set(session, preset)
+        // DSH's `auto` preset treats `approval=never` as a valid stored
+        // identity, while `set('auto')` writes the canonical `ask` policy.
+        // Restore the captured knobs when the preset bundle does not match.
+        const spec = this.ctx.permissionPresets.resolve?.(preset)
+        if (spec && typeof session.append === 'function') {
+          if (snapshot.sandbox !== undefined && spec.sandbox !== snapshot.sandbox) {
+            session.append('sandbox/mode', { mode: snapshot.sandbox })
+          }
+          if (snapshot.approval !== undefined && spec.approval !== snapshot.approval) {
+            session.append('approval/policy', { policy: snapshot.approval })
+          }
+        }
+        this.host.logger.info(`新主会话已继承旧主会话的权限预设：${preset}`)
+        return
+      } catch (error) {
+        this.host.logger.warn(`新主会话继承权限预设 ${preset} 失败，改用沙箱与审批事件：${errorMessage(error)}`)
+      }
+    }
+    if (typeof session.append !== 'function') return
+    try {
+      if (snapshot.sandbox) session.append('sandbox/mode', { mode: snapshot.sandbox })
+      if (snapshot.approval) session.append('approval/policy', { policy: snapshot.approval })
+      if (snapshot.sandbox || snapshot.approval) {
+        this.host.logger.info(
+          `新主会话已继承旧主会话权限：sandbox=${snapshot.sandbox ?? '默认'}，approval=${snapshot.approval ?? '默认'}`,
+        )
+      }
+    } catch (error) {
+      this.host.logger.warn(`新主会话写入继承的权限事件失败：${errorMessage(error)}`)
+    }
+  }
+
+  /** Capture the model choice the old main will use on its next step. */
+  private captureModelSelection(agent: any): ModelSelectionSnapshot | undefined {
+    try {
+      const current = agent?.model?.current?.()
+      if (current && typeof current.provider === 'string' && typeof current.model === 'string') {
+        return {
+          provider: current.provider,
+          model: current.model,
+          ...(typeof current.reasoningEffort === 'string' ? { reasoningEffort: current.reasoningEffort } : {}),
+        }
+      }
+    } catch (error) {
+      this.host.logger.warn(`读取旧主会话的模型选择失败：${errorMessage(error)}`)
+    }
+    return undefined
+  }
+
+  /** Fallback for model selection when the old Agent handle cannot be resolved. */
+  private async captureModelSelectionFromEvents(sessionId: string): Promise<ModelSelectionSnapshot | undefined> {
+    let events: SessionEventLike[] | undefined
+    try {
+      events = await this.readSessionEvents(sessionId)
+    } catch (error) {
+      this.host.logger.warn(`读取旧主会话的模型选择事件失败：${errorMessage(error)}`)
+    }
+    let found: ModelSelectionSnapshot | undefined
+    for (const event of events ?? []) {
+      if (event.type !== 'model/selection') continue
+      const data = (event as any).data ?? {}
+      if (typeof data.provider !== 'string' || typeof data.model !== 'string') continue
+      found = {
+        provider: data.provider,
+        model: data.model,
+        ...(typeof data.reasoningEffort === 'string' ? { reasoningEffort: data.reasoningEffort } : {}),
+      }
+    }
+    return found
+  }
+
+  /** Keep a user-selected model on the forked main instead of reverting to the deployment default. */
+  private inheritModelSelection(agent: any, selection: ModelSelectionSnapshot | undefined): void {
+    if (!selection || typeof agent?.model?.select !== 'function') return
+    try {
+      agent.model.select(selection)
+      this.host.logger.info(`新主会话已继承旧主会话的模型选择：${selection.provider}/${selection.model}`)
+    } catch (error) {
+      this.host.logger.warn(`新主会话继承模型选择失败：${errorMessage(error)}`)
     }
   }
 
@@ -230,7 +420,6 @@ export class SessionManager {
       const existing = await this.resolveAgentRaw(mappedId)
       if (existing) {
         await this.decorateIfManaged(existing)
-        await this.applyPermission(existing)
         return { agent: existing, sessionId: mappedId, created: false }
       }
       this.host.logger.warn(`映射的会话 ${mappedId} 不存在，将创建新的 DSH 原生会话（preset=${preset}）`)
@@ -258,7 +447,7 @@ export class SessionManager {
     } catch (error) {
       this.host.logger.warn(`重命名会话 ${sessionId} 失败：${errorMessage(error)}`)
     }
-    await this.applyPermission(agent)
+    await this.applyDefaultPermission(agent)
     try {
       await this.ctx.sessionPersistence?.flush()
     } catch {
@@ -308,6 +497,14 @@ export class SessionManager {
     const oldSessionId = await this.mainIdOrCreate(3)
     const sc = this.ctx.sessionController as any
     if (typeof sc.fork !== 'function') throw new Error('当前 DSH 版本不支持 sessionController.fork')
+    const oldAgent = await this.resolveAgentRaw(oldSessionId)
+    let permissionSnapshot: PermissionSnapshot | undefined
+    try {
+      permissionSnapshot = await this.capturePermissionSnapshot(oldAgent?.session, oldSessionId)
+    } catch (error) {
+      this.host.logger.warn(`读取旧主会话权限状态失败，新主会话将沿用 DSH 初始权限：${errorMessage(error)}`)
+    }
+    const modelSelection = this.captureModelSelection(oldAgent) ?? await this.captureModelSelectionFromEvents(oldSessionId)
     const forkResult = await sc.fork({ sessionId: oldSessionId, atSeq: options.atSeq })
     const newSessionId = String(forkResult?.sessionId ?? '')
     if (!newSessionId) throw new Error('fork 主会话未返回新的 session id')
@@ -323,7 +520,8 @@ export class SessionManager {
     const agent = await this.resolveAgentRaw(newSessionId)
     if (agent) {
       await this.decorateIfManaged(agent)
-      await this.applyPermission(agent)
+      await this.inheritPermission(agent, permissionSnapshot)
+      this.inheritModelSelection(agent, modelSelection)
       try {
         await this.ctx.sessionController.rename({ sessionId: newSessionId, title: 'Arisu' })
       } catch (error) {
@@ -347,13 +545,47 @@ export class SessionManager {
     return { oldSessionId, newSessionId }
   }
 
+  /** Read the whole schedule catalog without missing rows beyond the first page. */
+  private async listAllSchedules(): Promise<any[]> {
+    const scheduleService: any = this.ctx.schedule
+    if (!scheduleService) return []
+    if (typeof scheduleService.catalog === 'function') {
+      try {
+        const all = await scheduleService.catalog()
+        if (Array.isArray(all)) return all
+      } catch (error) {
+        this.host.logger.warn(`读取全部定时计划失败，回退到分页读取：${errorMessage(error)}`)
+      }
+    }
+    if (typeof scheduleService.list !== 'function') return []
+    const pageSize = 200
+    const all: any[] = []
+    const seen = new Set<string>()
+    let offset = 0
+    for (let page = 0; page < 500; page++) {
+      const listed = await scheduleService.list({ limit: pageSize, offset })
+      const items: any[] = Array.isArray(listed?.items) ? listed.items : []
+      if (items.length === 0) break
+      let added = 0
+      for (const item of items) {
+        const id = String(item?.id ?? item?.record?.id ?? '')
+        if (id && seen.has(id)) continue
+        if (id) seen.add(id)
+        all.push(item)
+        added += 1
+      }
+      offset += items.length
+      const total = typeof listed?.total === 'number' ? listed.total : undefined
+      if (total !== undefined && Number.isFinite(total) && offset >= total) break
+      if (items.length < pageSize || added === 0) break
+    }
+    return all
+  }
+
   /** Read the schedules whose delivery target is exactly this session. */
   async listTargetSchedules(sessionId: string): Promise<any[]> {
-    const scheduleService: any = this.ctx.schedule
-    if (!scheduleService || typeof scheduleService.list !== 'function') return []
     try {
-      const listed = await scheduleService.list({ limit: 100 })
-      const items: any[] = Array.isArray(listed?.items) ? listed.items : []
+      const items = await this.listAllSchedules()
       return items.filter(item => item?.target?.kind === 'session' && item.target.sessionId === sessionId)
     } catch (error) {
       this.host.logger.warn(`读取会话 ${sessionId} 的定时计划失败：${errorMessage(error)}`)
@@ -373,10 +605,9 @@ export class SessionManager {
     scheduleTargets: Record<string, string> = {},
   ): Promise<void> {
     const scheduleService: any = this.ctx.schedule
-    if (!scheduleService || typeof scheduleService.list !== 'function' || typeof scheduleService.edit !== 'function') return
+    if (!scheduleService || typeof scheduleService.edit !== 'function') return
     try {
-      const listed = await scheduleService.list({ limit: 100 })
-      const items: any[] = Array.isArray(listed?.items) ? listed.items : []
+      const items = await this.listAllSchedules()
       for (const item of items) {
         if (item?.target?.kind !== 'session' || item.target.sessionId !== oldSessionId) continue
         const scheduleId = String(item.id ?? item.record?.id ?? '')
@@ -384,7 +615,7 @@ export class SessionManager {
         const desiredSessionId = scheduleTargets[scheduleId] ?? newSessionId
         if (desiredSessionId === oldSessionId) continue
         try {
-          await scheduleService.edit(
+          const edited = await scheduleService.edit(
             {
               id: scheduleId,
               action: 'update',
@@ -394,6 +625,10 @@ export class SessionManager {
             // change notice is not injected into the freshly forked main.
             desiredSessionId,
           )
+          if (edited?.code === 'schedule_not_found' || edited?.code === 'schedule_conflict') {
+            this.host.logger.warn(`迁移定时计划 ${scheduleId} 未成功：${edited.code}`)
+            continue
+          }
           this.host.logger.info(`已将定时计划 ${scheduleId} 的目标从旧主会话 ${oldSessionId} 迁移到 ${desiredSessionId}`)
           if (desiredSessionId !== newSessionId) {
             let attached = false

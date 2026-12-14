@@ -24,14 +24,27 @@ async function setup(onTurnEnd = () => {}) {
   const scheduleEdits = []
   const scheduleActors = []
   const scheduleItems = []
-  const makeAgent = (id) => ({
-    id,
-    session: { id },
-    ctx: {
-      systemPrompt: { section: () => () => {} },
-      tools: { register: () => () => {}, restrict: () => () => {} },
-    },
-  })
+  const permissionBySession = new Map()
+  const makeAgent = (id) => {
+    const events = []
+    let selectedModel
+    return {
+      id,
+      session: {
+        id,
+        append: (type, data) => { events.push({ type, data }); return [] },
+        snapshotEvents: () => events.slice(),
+      },
+      model: {
+        current: () => selectedModel,
+        select: (selection) => { selectedModel = { ...selection } },
+      },
+      ctx: {
+        systemPrompt: { section: () => () => {} },
+        tools: { register: () => () => {}, restrict: () => () => {} },
+      },
+    }
+  }
   const ctx = {
     agents: {
       get: id => createdAgents.get(id),
@@ -58,7 +71,14 @@ async function setup(onTurnEnd = () => {}) {
       },
     },
     workspaceRegistry: { create: async () => ({ id: 'ws-test' }) },
-    permissionPresets: { set: (session, name) => { permissions.push({ session, name }) } },
+    permissionPresets: {
+      set: (session, name) => {
+        permissions.push({ session, name })
+        permissionBySession.set(session.id, name)
+        session.append?.('permission/preset', { preset: name })
+      },
+      current: session => permissionBySession.get(session.id) ?? 'custom',
+    },
     sessionPersistence: { flush: async () => {} },
     schedule: {
       list: async () => ({ items: scheduleItems }),
@@ -188,6 +208,159 @@ test('forkMain switches main mapping, keeps old main traceable, and migrates sch
   const reloaded = await StateStore.load(dir, logger)
   assert.equal(reloaded.data.roleSessions.main, forked.newSessionId)
   assert.deepEqual(reloaded.data.tasks['t-topic'].scheduleIds, ['sched-topic'])
+})
+
+test('ensureMainSession keeps a permission preset the user chose after creation', async () => {
+  const { sessions, permissions } = await setup()
+  const main = await sessions.ensureMainSession(1)
+  const agent = sessions.ctx.agents.get(main.sessionId)
+  sessions.ctx.permissionPresets.set(agent.session, 'workspace-write')
+  const before = permissions.length
+
+  const again = await sessions.ensureMainSession(1)
+
+  assert.equal(again.created, false)
+  assert.equal(permissions.length, before)
+  assert.equal(sessions.ctx.permissionPresets.current(again.agent.session), 'workspace-write')
+})
+
+test('forkMain inherits the old main permission preset instead of forcing danger-full-access', async () => {
+  const { sessions, permissions } = await setup()
+  const original = await sessions.ensureMainSession(1)
+  sessions.ctx.permissionPresets.set(sessions.ctx.agents.get(original.sessionId).session, 'workspace-write')
+  permissions.length = 0
+
+  const forked = await sessions.forkMain({ atSeq: 3, reason: 'test-permission-inherit' })
+
+  const newAgent = sessions.ctx.agents.get(forked.newSessionId)
+  assert.deepEqual(
+    permissions.filter(item => item.session.id === forked.newSessionId).map(item => item.name),
+    ['workspace-write'],
+  )
+  assert.equal(sessions.ctx.permissionPresets.current(newAgent.session), 'workspace-write')
+  assert.equal(sessions.ctx.permissionPresets.current(sessions.ctx.agents.get(original.sessionId).session), 'workspace-write')
+})
+
+test('forkMain restores custom sandbox and approval permissions from the old main', async () => {
+  const { sessions, permissions } = await setup()
+  const original = await sessions.ensureMainSession(1)
+  const oldSession = sessions.ctx.agents.get(original.sessionId).session
+  oldSession.append('sandbox/mode', { mode: 'workspace-write' })
+  oldSession.append('approval/policy', { policy: 'ask' })
+  permissions.length = 0
+  sessions.ctx.permissionPresets.current = () => 'custom'
+
+  const forked = await sessions.forkMain({ atSeq: 3, reason: 'test-custom-permission-inherit' })
+
+  const newSession = sessions.ctx.agents.get(forked.newSessionId).session
+  assert.deepEqual(newSession.snapshotEvents().slice(-2), [
+    { type: 'sandbox/mode', data: { mode: 'workspace-write' } },
+    { type: 'approval/policy', data: { policy: 'ask' } },
+  ])
+  assert.equal(permissions.length, 0)
+})
+
+test('forkMain inherits the model selection chosen on the old main', async () => {
+  const { sessions } = await setup()
+  const original = await sessions.ensureMainSession(1)
+  const oldAgent = sessions.ctx.agents.get(original.sessionId)
+  oldAgent.model.select({ provider: 'modelhub', model: 'deepseek-v4-flash', reasoningEffort: 'high' })
+
+  const forked = await sessions.forkMain({ atSeq: 3, reason: 'test-model-inherit' })
+
+  assert.deepEqual(sessions.ctx.agents.get(forked.newSessionId).model.current(), {
+    provider: 'modelhub',
+    model: 'deepseek-v4-flash',
+    reasoningEffort: 'high',
+  })
+})
+
+test('forkMain keeps custom knob values when the old preset cannot be read', async () => {
+  const { sessions, permissions } = await setup()
+  const original = await sessions.ensureMainSession(1)
+  const oldSession = sessions.ctx.agents.get(original.sessionId).session
+  oldSession.append('sandbox/mode', { mode: 'workspace-write' })
+  oldSession.append('approval/policy', { policy: 'ask' })
+  permissions.length = 0
+  sessions.ctx.permissionPresets.current = () => { throw new Error('projection unavailable') }
+
+  const forked = await sessions.forkMain({ atSeq: 3, reason: 'test-permission-current-failure' })
+
+  const newSession = sessions.ctx.agents.get(forked.newSessionId).session
+  assert.deepEqual(newSession.snapshotEvents().slice(-2), [
+    { type: 'sandbox/mode', data: { mode: 'workspace-write' } },
+    { type: 'approval/policy', data: { policy: 'ask' } },
+  ])
+  assert.equal(permissions.length, 0)
+})
+
+test('forkMain preserves approval=never for a stored auto preset', async () => {
+  const { sessions, permissions } = await setup()
+  const original = await sessions.ensureMainSession(1)
+  const oldSession = sessions.ctx.agents.get(original.sessionId).session
+  oldSession.append('sandbox/mode', { mode: 'danger-full-access' })
+  oldSession.append('approval/policy', { policy: 'never' })
+  permissions.length = 0
+  sessions.ctx.permissionPresets.current = () => 'auto'
+  sessions.ctx.permissionPresets.resolve = name => (
+    name === 'auto'
+      ? { sandbox: 'danger-full-access', approval: 'ask' }
+      : { sandbox: 'danger-full-access', approval: 'never' }
+  )
+
+  const forked = await sessions.forkMain({ atSeq: 3, reason: 'test-auto-preset-never' })
+
+  const newSession = sessions.ctx.agents.get(forked.newSessionId).session
+  assert.deepEqual(newSession.snapshotEvents().at(-1), {
+    type: 'approval/policy',
+    data: { policy: 'never' },
+  })
+  assert.ok(permissions.some(item => item.session.id === forked.newSessionId && item.name === 'auto'))
+})
+
+test('forkMain falls back to model/selection events when the old Agent handle is unavailable', async () => {
+  const { sessions } = await setup()
+  const original = await sessions.ensureMainSession(1)
+  const oldAgent = sessions.ctx.agents.get(original.sessionId)
+  oldAgent.session.append('model/selection', { provider: 'modelhub', model: 'deepseek-v4-flash' })
+  oldAgent.model = undefined
+
+  const forked = await sessions.forkMain({ atSeq: 3, reason: 'test-model-event-fallback' })
+
+  assert.deepEqual(sessions.ctx.agents.get(forked.newSessionId).model.current(), {
+    provider: 'modelhub',
+    model: 'deepseek-v4-flash',
+  })
+})
+
+test('forkMain migrates main-targeted schedules past the first list page', async () => {
+  const { sessions, scheduleItems, scheduleEdits } = await setup()
+  const original = await sessions.ensureMainSession(1)
+  for (let i = 0; i < 205; i++) {
+    scheduleItems.push({
+      id: `sched-other-${i}`,
+      target: { kind: 'session', sessionId: `session-other-${i}` },
+      status: 'active',
+    })
+  }
+  scheduleItems.push({
+    id: 'sched-main-last-page',
+    target: { kind: 'session', sessionId: original.sessionId },
+    status: 'active',
+  })
+  sessions.ctx.schedule.list = async ({ limit = 100, offset = 0 } = {}) => {
+    const items = scheduleItems.slice(offset, offset + limit)
+    return { items, total: scheduleItems.length, limit, offset }
+  }
+
+  const targets = await sessions.listTargetSchedules(original.sessionId)
+  assert.deepEqual(targets.map(item => item.id), ['sched-main-last-page'])
+
+  const forked = await sessions.forkMain({ atSeq: 3, reason: 'test-schedule-pagination' })
+  const edit = scheduleEdits.find(item => item.id === 'sched-main-last-page')
+  assert.ok(edit)
+  assert.equal(edit.patch.target.sessionId, forked.newSessionId)
+  assert.equal(scheduleEdits.length, 1)
 })
 
 

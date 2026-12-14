@@ -31,9 +31,15 @@ export interface PluginContext {
   }
   permissionPresets?: {
     set(session: any, name: string): void
+    current?(session: any): string
+    resolve?(name: string): { sandbox: 'read-only' | 'workspace-write' | 'danger-full-access'; approval: 'ask' | 'never' }
   }
   approval?: {
     setPolicy(agent: any, policy: 'ask' | 'never'): void
+    overrideOf?(session: any): 'ask' | 'never' | undefined
+  }
+  sandboxPolicy?: {
+    overrideOf?(session: any): string | undefined
   }
   schedule: {
     create(request: any, actorSessionId?: string, signal?: AbortSignal): Promise<any>
