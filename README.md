@@ -1,32 +1,61 @@
 # Arisu
 
-Arisu 是一个面向个人日常事务的主动型 DSH（DeepSeek Harness）插件，结合了 dsh-superagent-prototype 的“主会话 + 独立任务会话”思路与 Hermes Agent 的长期记忆、技能沉淀和自动复盘/整理机制。
+Arisu 是一个面向个人日常事务的主动型 DSH（DeepSeek Harness）插件：通过 Telegram 与用户交流，自动感知并路由话题到独立的 DSH 会话，在话题明晰时把主会话内容 offload 到专门会话并用 DSH 原生 fork 回退主会话，同时保留长期记忆、技能沉淀、6 小时空闲自省与定期经验整理。
 
-## 能力
+## 核心能力
 
-- **Telegram 对接**：长轮询接收消息（支持通过 HTTP 代理访问 Telegram API），主会话最终回复自动发回 Telegram；支持 `/start`、`/help`、`/tasks`、`/status`。
-- **主动通知**：Arisu 在任务报告/定时事件触发的回合中调用 `arisu_notify` 主动联系用户；任务会话需要时也可直接通知。
-- **独立任务会话**：`arisu_task_start` 为一次性耗时任务创建独立 DSH 会话；任务通过 `arisu_report` 把简洁结果送回主会话，不占用 Arisu 自己的上下文。
-- **周期/延时任务与提醒**：基于 DSH 持久 Schedule 服务创建定时计划（after/at/every/daily/weekly/cron/rrule），任务会话持久存在；`arisu_remind` 把提醒投递到主会话。
-- **临时子代理**：主会话与任务会话预设都包含内置 `subagent` / `subagent_fork` 工具，适合快速临时子任务。
-- **自我改进（Hermes 风格）**：
-  - `arisu_memory` 维护 `USER.md`（用户偏好/纠正）与 `MEMORY.md`（工作记忆），自动注入系统提示，带字符上限。
-  - `arisu_skill_manage` 维护 Markdown 经验技能，注册为全局 DSH 技能 provider，可用 `skill` 工具按需加载；删除会归档而非硬删除。
-  - 用户纠正或复杂回合结束后，自动在后台创建一次性“复盘会话”提炼记忆/技能；每周定时由独立的 Curator 会话整理经验库。
-- **可观测与安全**：状态与经验文件保存在工作区；日志在 `<stateDir>/logs/`；Telegram token 从独立文件读取，不进入仓库和日志。
+- **Telegram 对接**：长轮询接收消息（支持通过 HTTP 代理访问 Telegram API），支持纯文本消息与回复（reply-to）关系；会话最终回复自动发回 Telegram。提供 `/help`、`/topics`、`/tasks`、`/status` 以及人工介入命令。
+- **会话自动路由**：
+  - 每个具体任务/话题都有独立的 DSH 原生 session（kind：`topic` / `one-off` / `scheduled`）。
+  - 插件维护话题目录（标题、描述、关键词、摘要、最近活动时间）。明显匹配的消息会直接路由到对应话题会话，不需要经过主会话展开细节。
+  - 用户回复 Arisu 的某条消息时，插件根据发送的 Telegram message_id 记录把回复准确路由回原会话。
+  - 不确定属于哪个话题、或一两句话还说不清的消息会先交给主会话；明晰后再 offload 到独立话题会话。
+- **主会话 offload 与 DSH fork（非全量、话题相关的智能压缩）**：
+  - `arisu_topic_send` / `arisu_topic_create` 把消息转交给话题会话，由该会话直接回复 Telegram，并可自动 rewind 主会话，让主会话看起来从始至终都聚焦。
+  - `arisu_offload_topic` 把主会话尾部若干回合移交给新的独立话题会话，同时通过 DSH 原生 `sessionController.fork` 在主会话保留事件前缀的边界处 fork 并切换 `roleSessions.main`，达成“一开始就正确路由到话题会话”的效果。
+  - `arisu_offload_topics` 做批量整理：主会话里混着的多段不相关话题可以按回合号（`turns`，1-based，支持 `[1,2]` / `"3-8"`）一次归档——已有对应话题/任务会话的用 `topic_id` 把原话历史并入那个会话（写入一条 `[主会话历史归档]` 消息，不计为任务执行、不触发汇报）；没有对应会话的一次性事项用 `title`/`description`/`keywords` 新建话题。全部归档后按最早被移出回合的边界 fork 一次，主会话回退到这些内容之前（可全量回退为空，只留话题目录与交接摘要），并由 assembler 依据被移出的对话和话题目录拼装新主会话的交接摘要。
+  - `arisu_main_rewind` 的 `drop_turns` 可以等于主会话回合总数，用全量 fork 回退把主会话清到只剩话题目录与交接摘要。
+  - 切换后的新主会话会自动获得最新话题/任务会话目录、所有任务 session id 与主会话交接摘要（handoff）。需要时可用内部 assembler 会话专门拼装新主会话交接摘要。
+  - 主会话 fork 时，指向旧主会话的提醒/定时计划会自动迁移：创建于被归档回合内的日程随话题迁到对应话题/任务会话（例如「买建行刷刷乐」的提醒跟着「建行刷刷乐提醒」话题走），其余留在主会话的日程迁到新主会话；迁移产生的日程变更通知不会注入新主会话。DSH 原生 compaction 仍照常运行，不干涉。
+- **生命周期规则**：
+  - **6 小时无新用户消息**：话题会话视为“暂时完成”，插件触发一次后台自省复盘（总结并写入话题摘要，必要时更新记忆/技能）；主会话空闲 6 小时也会自省，并可唤醒主会话做维护提示，把零散“随口一提”的内容 offload 到独立会话。
+  - **5 天续期窗口**：5 天内有新消息的会话可以继续；超过 5 天后旧会话被标记为仅作参考。相关内容再次出现时，插件以旧会话摘要/近期对话作为参考上下文，在新的会话中开始。
+- **主动通知、周期/延时任务与提醒**：基于 DSH 持久 Schedule 服务创建定时计划（after/at/every/daily/weekly/cron/rrule），任务会话持久存在；`arisu_remind` 把提醒投递到主会话。
+- **临时子代理**：主会话与任务会话预设均包含内置 `subagent` / `subagent_fork` 工具。
+- **自我改进**：`arisu_memory` 维护 `USER.md` / `MEMORY.md`；`arisu_skill_manage` 维护 Markdown 经验技能并注册为全局技能 provider；自动复盘、空闲总结与每周 Curator 整理。
+- **可观测与安全**：状态与经验文件保存在工作区 `<stateDir>`；日志在 `<stateDir>/logs/`（含 `routing.jsonl`、`compaction.jsonl`、`lifecycle.jsonl`、`tasks.jsonl` 等）；Telegram token 从独立文件读取，不进入仓库和日志。
 
-## 工作方式
+## 在工作区中的结构
 
 ```text
-Telegram <-> Arisu 主会话 (arisu-main)
-                 |- arisu_task_start -> 任务会话 (arisu-task-*)，结果通过 arisu_report 回来
-                 |- arisu_schedule_create -> 任务会话 + DSH Schedule 持久定时
-                 |- arisu_remind -> 主会话定时提醒
-                 |- subagent / subagent_fork -> 临时子代理
-                 |- arisu_notify -> Telegram 主动消息
-                 |- arisu_memory / arisu_skill_manage
-                 `- 后台复盘会话 + 每周 Curator 会话
+Telegram <-> TopicRouter（自动路由 / 人工命令 / reply-to 映射）
+                |
+                ├─ 明确匹配 / 手动指定 ──> 话题/任务会话 (DSH 原生 session，arisu-task preset)
+                |                              |- arisu_topic_update 维护摘要/关键词
+                |                              |- arisu_report（一次性/周期任务）
+                |                              `- 回复自动发回 Telegram
+                ├─ 不确定/新话题 ──> Arisu 主会话 (DSH 原生 session，arisu-main preset)
+                |                     |- arisu_topic_send / arisu_topic_create / arisu_offload_topic / arisu_offload_topics / arisu_main_rewind
+                |                     `- 话题目录 + 交接摘要自动注入系统提示
+                ├─ LifecycleManager（定期扫描：5 天过期、6 小时空闲自省与主会话维护）
+                ├─ ReflectionManager（后台复盘、空闲总结、内部 assembler 会话拼装主会话交接）
+                └─ MainCompactor（事件边界计算、offload、fork 主会话、handoff 更新）
 ```
+
+所有由 Arisu 创建的主会话、话题/任务会话、Curator 与内部复盘/拼装会话都通过 DSH 原生 `sessionController.create` 创建（不自行指定 session id），主会话 fork 通过 `sessionController.fork` 创建，因此会作为普通 DSH 会话出现在对应工作区中，可在 DSH 中查看和切换。Arisu 在 `state.json` 中维护映射：`roleSessions.main` / `roleSessions.curator`、`mainHistory`、各 `tasks[].sessionId`，以及运行期的 `internalSessions`。
+
+## Telegram 命令
+
+- `/help`、`/start`：帮助信息
+- `/topics`（别名 `/sessions`）：列出所有话题/任务会话（id、状态、session id、关键词、摘要）
+- `/tasks`：按状态列出托管任务/话题
+- `/status`：主会话、当前手动路由、交接状态、复盘队列等
+- `/route <id> <文本>`：手动把一条消息路由到指定话题/任务会话
+- `/switch <id>`：把后续消息手动锁定到指定会话，直到 `/auto`
+- `/auto`：恢复正常自动路由
+- `/main [文本]`：解除手动锁定；若带文本则直接发给主会话
+- `/new <标题> | <文本>`：手动创建新话题会话并发首条消息；省略文本时创建并锁定到该话题
+- `/archive <id>`：手动归档话题/任务
 
 ## 配置
 
@@ -36,7 +65,6 @@ Telegram <-> Arisu 主会话 (arisu-main)
 {
   "cwd": "/Users/you/workspace",
   "stateDir": "/Users/you/workspace/.arisu",
-  "mainSessionId": "arisu-main",
   "timeZone": "Asia/Shanghai",
   "telegram": {
     "enabled": true,
@@ -46,6 +74,20 @@ Telegram <-> Arisu 主会话 (arisu-main)
     "allowedChats": [],
     "ownerBinding": "first-user",
     "pollTimeoutSeconds": 25
+  },
+  "routing": {
+    "autoRoute": true,
+    "autoRouteThreshold": 0.55,
+    "autoRouteMargin": 0.15
+  },
+  "lifecycle": {
+    "idleHours": 6,
+    "maxContinueDays": 5,
+    "sweepIntervalMinutes": 2,
+    "mainIdleMaintenance": true,
+    "mainIdleReflection": true,
+    "assemblerEnabled": true,
+    "rewindAfterRoute": true
   },
   "experience": {
     "reflect": true,
@@ -57,9 +99,15 @@ Telegram <-> Arisu 主会话 (arisu-main)
 }
 ```
 
+- `routing.autoRouteThreshold` / `autoRouteMargin`：插件侧保守的自动路由阈值；达不到或两个话题太接近时交给主会话判断，避免误路由。提高阈值会更频繁经过主会话。
+- `lifecycle.idleHours`：默认 6；话题/主会话超过该时长无新用户消息时触发自省总结与维护。
+- `lifecycle.maxContinueDays`：默认 5；超过该天数的旧会话只作参考上下文，相关新内容会开新会话。
+- `lifecycle.rewindAfterRoute`：路由消息到话题会话后是否默认 fork 回退主会话当前回合（默认 true）。
+- `lifecycle.assemblerEnabled`：主会话 offload/切回时是否启用内部 assembler 会话拼装交接摘要（默认 true；失败时保留基础交接摘要）。
 - `telegram.tokenFile` 文件建议权限 `600`；也支持环境变量 `ARISU_TELEGRAM_BOT_TOKEN`。
 - 未配置 `allowedUsers` 且未绑定过 owner 时，第一个给 bot 发消息的人会被绑定为 owner（之后其他人会被拒绝），建议首次使用后确认状态文件里的绑定信息。
 - `proxy` 用于需要代理才能访问 `api.telegram.org` 的网络；留空则直连。
+- 旧配置里的 `mainSessionId` 已废弃并被忽略；主会话使用 DSH 原生 session id，映射持久化在 `state.json` 的 `roleSessions.main` 中。
 
 ## 开发
 
@@ -71,7 +119,7 @@ npm test
 npm run check
 ```
 
-`lib/` 是本地安装实际运行的构建产物（已在 `.gitignore` 中忽略，安装前需 `npm run build`）。测试使用 Node 内置 `node:test`，覆盖状态存储、经验记忆/技能、Telegram 网关授权/绑定/分片、任务调度参数与提示构造等核心逻辑。
+`lib/` 是本地安装实际运行的构建产物（已在 `.gitignore` 中忽略，安装前需 `npm run build`）。测试使用 Node 内置 `node:test`，覆盖状态存储、经验记忆/技能、Telegram 授权/绑定/分片/reply-to、任务调度、话题路由、5 天参考会话、DSH fork offload 与 handoff、6 小时空闲自省/过期扫描等核心逻辑。
 
 ## 安装到 DSH
 
@@ -79,7 +127,8 @@ npm run check
 
 ## 限制
 
-- Telegram 轮询、定时任务和后台复盘都需要 DSH Host 进程运行。
+- Telegram 轮询、定时任务、后台复盘、空闲扫描和主会话 fork/handoff 都需要 DSH Host 进程运行。
 - 目前只处理文本消息（图片/文件消息暂未接入）。
-- 记忆与技能由模型主动维护，自动复盘只消费有限摘要；请定期检查 `.arisu/experience/` 下文件。
+- 自动路由是保守的关键词/短语匹配，拿不准会交给主会话判断；请让模型在话题 keywords 中填写可区分的短语以提升命中率。
+- 主会话 fork/offload 依赖运行版 DSH 的 `sessionController.fork` 与可读取的会话事件日志；若当前运行环境不提供这些能力，工具会返回明确错误并保留主会话不变。
 - 托管会话被设置为 `danger-full-access` 以便无人值守运行，请确保该 DSH profile 运行在你信任的本机账户下。

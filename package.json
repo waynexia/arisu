@@ -1,8 +1,8 @@
 {
   "name": "dsh-arisu",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Arisu: a proactive, Telegram-connected personal agent for DeepSeek Harness with isolated task sessions and self-maintaining experience.",
+  "description": "Arisu: a proactive, Telegram-connected personal agent for DeepSeek Harness with topic-aware session routing, native fork offload, idle lifecycle and self-maintaining experience.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {

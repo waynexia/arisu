@@ -7,7 +7,7 @@
       config:
         id: arisu-main
         name: Arisu 主助手
-        description: Arisu 主动助手主会话专用，不供手动选择；可派发独立任务、使用临时子代理并维护经验。
+        description: Arisu 主动助手主会话专用，不供手动选择；负责话题路由、会话 offload/fork 切换、任务派发与经验维护。
         order: 92
         plugins:
           - id: persona
@@ -92,7 +92,7 @@
       config:
         id: arisu-task
         name: Arisu 任务执行器
-        description: Arisu 派生任务、复盘与经验整理的独立会话专用，不供手动选择。
+        description: Arisu 派生话题/任务会话、复盘与经验整理的独立会话专用，不供手动选择。
         order: 93
         plugins:
           - id: persona

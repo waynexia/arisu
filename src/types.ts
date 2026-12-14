@@ -1,4 +1,4 @@
-export type ManagedRole = 'main' | 'task' | 'reflection' | 'curator'
+export type ManagedRole = 'main' | 'task' | 'reflection' | 'curator' | 'assembler'
 
 export type PluginLogger = {
   info?: (...args: unknown[]) => void
@@ -107,24 +107,43 @@ export interface ArisuConfig {
   configFile: string
   cwd: string
   stateDir: string
-  mainSessionId: string
   timeZone: string
   taskReportMaxChars: number
   telegram: TelegramConfig
   experience: ExperienceConfig
+  routing: RoutingConfig
+  lifecycle: LifecycleConfig
 }
 
-export type TaskKind = 'one-off' | 'scheduled'
+export interface RoutingConfig {
+  autoRoute: boolean
+  autoRouteThreshold: number
+  autoRouteMargin: number
+}
+
+export interface LifecycleConfig {
+  idleHours: number
+  maxContinueDays: number
+  sweepIntervalMinutes: number
+  mainIdleMaintenance: boolean
+  mainIdleReflection: boolean
+  assemblerEnabled: boolean
+  rewindAfterRoute: boolean
+}
+
+export type TaskKind = 'one-off' | 'scheduled' | 'topic'
 export type TaskStatus =
   | 'starting'
   | 'running'
   | 'idle'
+  | 'active'
   | 'waiting'
   | 'blocked'
   | 'failed'
   | 'completed'
   | 'scheduled'
   | 'cancelled'
+  | 'archived'
 
 export interface TaskReport {
   at: number
@@ -134,7 +153,8 @@ export interface TaskReport {
 
 export interface TaskRecord {
   id: string
-  sessionId: string
+  /** DSH native session id created for this task; absent until creation succeeds. */
+  sessionId?: string
   title: string
   prompt: string
   kind: TaskKind
@@ -145,13 +165,31 @@ export interface TaskRecord {
   lastRunAt?: number
   lastReport?: TaskReport
   error?: string
+  /** Routing metadata for topic/task sessions. */
+  description?: string
+  keywords?: string[]
+  summary?: string
+  lastUserMessageAt?: number
+  lastAssistantMessageAt?: number
+  lastActivityAt?: number
+  idleHandledAt?: number
+  archivedAt?: number
+  archivedReason?: 'expired' | 'completed' | 'manual'
+  referenceSessionIds?: string[]
+  originSessionId?: string
 }
 
 export interface InternalSessionRecord {
-  role: 'reflection' | 'curator'
+  role: 'reflection' | 'curator' | 'assembler'
   title: string
   createdAt: number
   parentSessionId?: string
+}
+
+/** Mapping from long-lived Arisu roles to their DSH native session ids. */
+export interface RoleSessionMap {
+  main?: string
+  curator?: string
 }
 
 export interface StateData {
@@ -165,6 +203,7 @@ export interface StateData {
     botUsername?: string
     lastPollAt?: number
   }
+  roleSessions: RoleSessionMap
   tasks: Record<string, TaskRecord>
   internalSessions: Record<string, InternalSessionRecord>
   reflection: {
@@ -172,6 +211,36 @@ export interface StateData {
     dayKey?: string
     countToday: number
   }
+  routing: {
+    manualTopicId?: string
+    manualSetAt?: number
+    /** Latest Telegram message id per chat mapped back to a managed session (for reply-to routing). */
+    recentRoutes: Record<string, TelegramMessageRoute>
+  }
+  lifecycle: {
+    lastSweepAt?: number
+    mainActivityAt?: number
+    mainIdleHandledAt?: number
+    mainSummary?: string
+    idleHandledAt: Record<string, number>
+    handoff?: MainHandoff
+  }
+  mainHistory: Array<{ sessionId: string; replacedAt: number; reason: string; atSeq?: number }>
+}
+
+export interface TelegramMessageRoute {
+  sessionId: string
+  role: 'main' | 'task'
+  taskId?: string
+  at: number
+}
+
+export interface MainHandoff {
+  summary: string
+  updatedAt: number
+  fromSessionId?: string
+  toSessionId?: string
+  topicIds?: string[]
 }
 
 export interface InboundMessage {
@@ -181,6 +250,7 @@ export interface InboundMessage {
   text: string
   messageId: number
   requestId: string
+  replyToMessageId?: number
 }
 
 export interface TurnInfo {
@@ -196,6 +266,9 @@ export interface TurnInfo {
   reportedExplicitly: boolean
   telegramChats: string[]
   correctionDetected: boolean
+  suppressReply: boolean
+  /** True when this turn only imports archived history from the main session. */
+  historyImport?: boolean
   startedAt: number
   endedAt: number
 }

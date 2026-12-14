@@ -14,18 +14,25 @@ async function setup() {
   config.stateDir = dir
   const logger = new Logger(dir)
   const state = await StateStore.load(dir, logger)
+  await state.update(data => { data.roleSessions.main = 'session-main-test' })
   const mainDeliveries = []
   const scheduleCalls = []
+  let sessionCounter = 0
   const sessions = {
-    ensureSession: async () => ({ agent: {}, created: true }),
+    ensureSession: async (options) => {
+      if (options.sessionId) return { agent: {}, sessionId: options.sessionId, created: false }
+      const sessionId = `session-task-test-${++sessionCounter}`
+      await options.onCreated?.(sessionId)
+      return { agent: {}, sessionId, created: true }
+    },
     sendPrompt: async (sessionId, requestId, text) => {
       mainDeliveries.push({ sessionId, requestId, text })
     },
     deliverToMain: async (text, requestId) => {
-      mainDeliveries.push({ sessionId: config.mainSessionId, requestId, text })
+      mainDeliveries.push({ sessionId: state.data.roleSessions.main, requestId, text })
     },
     queueToMain: (text, requestId) => {
-      mainDeliveries.push({ sessionId: config.mainSessionId, requestId, text })
+      mainDeliveries.push({ sessionId: state.data.roleSessions.main, requestId, text })
     },
   }
   const ctx = {
@@ -62,7 +69,8 @@ test('TaskManager starts one-off tasks in isolated task sessions', async () => {
   assert.equal(result.ok, true)
   assert.equal(result.task.kind, 'one-off')
   assert.equal(result.task.status, 'running')
-  assert.ok(result.task.session_id.startsWith('arisu-task-'))
+  assert.ok(result.task.session_id.startsWith('session-task-test-'))
+  assert.equal(tasks.get(result.task.task_id).sessionId, result.task.session_id)
   assert.equal(mainDeliveries.length, 1)
   assert.equal(mainDeliveries[0].sessionId, result.task.session_id)
   assert.match(mainDeliveries[0].text, /查询快递状态/)
@@ -121,4 +129,22 @@ test('TaskManager implicit report on task turn end and task list text', async ()
   assert.equal(tasks.get(task.id).status, 'completed')
   assert.ok(mainDeliveries.some(d => d.text.includes('总结完成了')))
   assert.match(tasks.formatTasksText(), /写总结/)
+})
+
+test('history-import turns do not trigger task reports or advance task run state', async () => {
+  const { tasks, mainDeliveries } = await setup()
+  const created = await tasks.createSchedule({
+    title: '盯机票', prompt: '检查机票', kind: 'daily', time: '09:00', time_zone: 'Asia/Shanghai',
+  })
+  const task = tasks.get(created.task.task_id)
+  const before = mainDeliveries.length
+  await tasks.handleTurnEnd({
+    sessionId: task.sessionId, role: 'task', turn: 2, reason: { kind: 'completed' },
+    finalText: '已吸收主会话历史归档。', assistantTexts: ['已吸收主会话历史归档。'], userTexts: [],
+    toolCalls: 0, toolNames: [], reportedExplicitly: false, telegramChats: [], correctionDetected: false,
+    suppressReply: false, historyImport: true, startedAt: Date.now() - 10, endedAt: Date.now(),
+  })
+  assert.equal(mainDeliveries.length, before)
+  assert.equal(tasks.get(task.id).lastRunAt, undefined)
+  assert.equal(tasks.get(task.id).status, 'scheduled')
 })

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Arisu",
-    "description": "通过 Telegram 与你沟通的主动型个人助手：把一次性与周期性任务放进独立 DSH 会话执行，并自动维护长期记忆与经验技能。在 ~/.arisu/config.json 中配置工作目录、状态目录与 Telegram token 文件路径。Telegram 轮询和定时任务要求 Host 持续运行；bot token 从独立文件读取，不会进入仓库。Arisu 活跃时会发送 Telegram 消息并发起模型请求；关闭插件会停止轮询、任务派发与消息发送，但保留工作区中的状态文件。"
+    "description": "通过 Telegram 与你沟通的主动型个人助手：自动把话题消息路由到独立 DSH 会话，在 5 天续期规则和 6 小时空闲自省下维护会话，并在话题明晰时 offload 内容、用 DSH fork 回退和切换主会话，同时自动维护长期记忆与经验技能。在 ~/.arisu/config.json 中配置工作目录、状态目录、路由阈值、生命周期与 Telegram token 文件路径。Telegram 轮询、定时任务、空闲扫描与会话 fork 要求 Host 持续运行；bot token 从独立文件读取，不会进入仓库。Arisu 活跃时会发送 Telegram 消息并发起模型请求；关闭插件会停止轮询、任务派发与消息发送，但保留工作区中的状态文件。"
   }
 }

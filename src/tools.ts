@@ -5,16 +5,27 @@ import type { MemoryStore, MemoryTarget, SkillStore } from './experience.js'
 import type { Logger } from './logger.js'
 import { errorMessage, truncate } from './util.js'
 
+export interface TopicToolHooks {
+  createTopic(args: Record<string, any>, exec: any): Promise<unknown>
+  sendToTopic(args: Record<string, any>, exec: any): Promise<unknown>
+  updateTopic(args: Record<string, any>, exec: any): Promise<unknown>
+  listTopics(args: Record<string, any>, exec: any): Promise<unknown>
+  offloadTopic(args: Record<string, any>, exec: any): Promise<unknown>
+  offloadTopics(args: Record<string, any>, exec: any): Promise<unknown>
+  rewindMain(args: Record<string, any>, exec: any): Promise<unknown>
+}
+
 export interface ToolsDeps {
   config: ArisuConfig
   logger: Logger
   tasks: TaskManager
   memory: MemoryStore
   skills: SkillStore
-  notifyUser(text: string): Promise<{ chatId: string; chunks: number }>
+  notifyUser(text: string, meta?: { sessionId?: string; taskId?: string; role?: 'main' | 'task' }): Promise<{ chatId: string; chunks: number }>
   scheduleList(active?: boolean): Promise<Record<string, unknown>[]>
   scheduleCancel(scheduleId: string): Promise<Record<string, unknown>>
   remind(args: Record<string, unknown>): Promise<Record<string, unknown>>
+  topics?: TopicToolHooks
 }
 
 function makeTool(
@@ -72,6 +83,17 @@ const TIMING_PROPERTIES: Record<string, unknown> = {
     type: 'string',
     description: 'kind=rrule 时必填：包含 DTSTART 与 RRULE 两行，如 "DTSTART;TZID=Asia/Shanghai:20261214T090000\\nRRULE:FREQ=DAILY;COUNT=1"。',
   },
+}
+
+const KEYWORDS_PROPERTY = {
+  type: 'array',
+  items: { type: 'string' },
+  description: '用于路由匹配的独特关键词/别名/短语（中文建议包含 2–8 字的可区分短语），不要只写过于宽泛的单个地名或常用词。',
+}
+
+function requireTopicHooks(deps: ToolsDeps): TopicToolHooks {
+  if (!deps.topics) throw new Error('话题路由服务未初始化')
+  return deps.topics
 }
 
 function memoryTools(deps: ToolsDeps): ToolDefinitionLike[] {
@@ -164,22 +186,157 @@ function memoryTools(deps: ToolsDeps): ToolDefinitionLike[] {
   ]
 }
 
+function topicTools(deps: ToolsDeps): ToolDefinitionLike[] {
+  const requireTopics = () => requireTopicHooks(deps)
+  return [
+    makeTool(
+      'arisu_topic_create',
+      '创建一个独立的持久话题会话（kind=topic），用于承接一个具体话题/任务的后续持续对话或执行。返回 topic_id 与 DSH session_id。若提供 initial_message，会立即让该话题会话处理；在 Telegram 用户回合中调用且 deliver_reply=true 时，话题会话的最终回复会发回用户，并抑制主会话重复回复。',
+      OBJ(
+        {
+          title: { type: 'string', description: '简洁明确的话题标题。' },
+          description: { type: 'string', description: '话题范围、目标、约束与背景，用于该会话指令和后续路由。' },
+          keywords: KEYWORDS_PROPERTY,
+          summary: { type: 'string', description: '可选：当前已有摘要。' },
+          initial_message: { type: 'string', description: '可选：立即发给话题会话的首条消息/任务说明。' },
+          deliver_reply: { type: 'boolean', description: 'initial_message 触发的回复是否发回当前 Telegram 用户；默认 true。' },
+          rewind: { type: 'boolean', description: '在 Telegram 用户回合中由话题会话回复用户时，是否 fork 回退主会话当前回合；省略使用配置默认值（true）。' },
+          drop_turns: { type: 'number', description: 'rewind=true 时回退的用户回合数，默认 1（当前回合）。' },
+        },
+        ['title'],
+      ),
+      async (args, exec) => requireTopics().createTopic(args, exec),
+    ),
+    makeTool(
+      'arisu_topic_send',
+      '把用户消息或补充指令转交给已有话题/任务会话（不要在主会话展开该话题）。message 省略时默认使用当前回合的用户消息。Telegram 用户回合中会默认让该会话的回复发回用户、抑制主会话回复，并按配置把主会话 fork 回退到当前回合之前，使路由看起来从一开始就发生。',
+      OBJ(
+        {
+          topic_id: { type: 'string', description: '目标话题/任务的 task_id（也接受唯一 session_id 或精确标题）。' },
+          message: { type: 'string', description: '可选：要发送的消息；省略则使用当前用户消息。' },
+          deliver_reply: { type: 'boolean', description: '是否把目标会话回复发回 Telegram 用户并抑制主会话回复；默认 true。' },
+          rewind: { type: 'boolean', description: '是否在主会话中 fork 回退当前回合；省略使用配置默认值（true）。' },
+          drop_turns: { type: 'number', description: 'rewind=true 时回退的用户回合数，默认 1（当前回合）。' },
+        },
+        ['topic_id'],
+      ),
+      async (args, exec) => requireTopics().sendToTopic(args, exec),
+    ),
+    makeTool(
+      'arisu_topic_update',
+      '更新话题/任务会话的路由元数据。话题会话调用时可省略 topic_id 更新自身。keywords 用于后续自动路由匹配；summary 用于概括当前进展与结论。',
+      OBJ(
+        {
+          topic_id: { type: 'string', description: '目标 task_id；话题会话自身调用时可省略。' },
+          title: { type: 'string', description: '新标题。' },
+          description: { type: 'string', description: '新的话题说明。' },
+          keywords: KEYWORDS_PROPERTY,
+          summary: { type: 'string', description: '新的进展/结论摘要。' },
+          status: { type: 'string', description: '主会话可设置状态：active/idle/waiting/blocked/completed/archived 等。' },
+        },
+      ),
+      async (args, exec) => requireTopics().updateTopic(args, exec),
+    ),
+    makeTool(
+      'arisu_topic_list',
+      '列出 Arisu 托管的话题与任务会话及其状态、session id、关键词和摘要。',
+      OBJ(
+        {
+          include_archived: { type: 'boolean', description: '是否包含已归档/过期会话。' },
+          kind: { type: 'string', enum: ['topic', 'one-off', 'scheduled'], description: '可选：按类型过滤。' },
+          limit: { type: 'number', description: '最多返回条数，默认 50。' },
+        },
+      ),
+      async (args, exec) => requireTopics().listTopics(args, exec),
+    ),
+    makeTool(
+      'arisu_offload_topic',
+      '把主会话尾部的若干回合移交为新的独立话题会话，并用 DSH fork 将主会话回退到这些内容之前、切换主会话映射，达成“一开始就正确路由”的效果。用于：1) 主会话中先处理了不确定话题，清晰后移出；2) 6 小时空闲后的随口一提整理。新主会话会自动看到话题目录和交接摘要。需要提前创建话题会话时也可配合 arisu_main_rewind。',
+      OBJ(
+        {
+          title: { type: 'string', description: '新话题标题。' },
+          description: { type: 'string', description: '话题范围与目标。' },
+          keywords: KEYWORDS_PROPERTY,
+          summary: { type: 'string', description: '可选：已有摘要。' },
+          continuation: { type: 'string', description: '可选：交给新话题会话继续处理的事项。' },
+          drop_turns: { type: 'number', description: '从主会话尾部移出的用户回合数（包含当前正在进行的回合），默认 1。' },
+          assemble: { type: 'boolean', description: '是否专门开内部会话拼装新主会话交接摘要；默认 true。' },
+          deliver_reply: { type: 'boolean', description: '是否让新话题会话回复当前 Telegram 用户并抑制旧主会话回复；默认 false（保留旧主会话当前回合回复）。' },
+        },
+        ['title'],
+      ),
+      async (args, exec) => requireTopics().offloadTopic(args, exec),
+    ),
+    makeTool(
+      'arisu_offload_topics',
+      '批量整理主会话：把主会话中指定的若干段回合（turns，1-based 回合号，如 [1,2] 或 "3-8"）分别归档到各自的话题/任务会话，并一次性用 DSH fork 把主会话回退到最早被移出回合之前、切换主会话映射。每个 move 二选一：topic_id 并入已有话题/任务会话（把主会话里的原话历史写进那个会话）；或给 title/description/keywords 新建话题（适合一次性的提醒等没有专门会话的事项）。工具会更新带 topic_id/session_id 的交接摘要，并让内部 assembler 根据被移出的对话和话题目录拼装新主会话摘要。注意：回退后新主会话不再包含从最早移出回合起的任何回合（包括未放进 moves 的回合与本维护回合），所以要把所有需要保留的话题回合都放进 moves。主要用于空闲维护/主会话整理，把混在主会话里的多个不相关话题一次清干净。',
+      OBJ(
+        {
+          moves: {
+            type: 'array',
+            description: '要归档的话题段列表，每项一段：turns 是主会话回合号（[1,2]、"3-8"、"1,2,5-7" 均可）；并入已有话题/任务会话给 topic_id，新建话题给 title/description/keywords（二选一）。',
+            items: {
+              type: 'object',
+              properties: {
+                turns: {
+                  description: '主会话回合号：数字数组（如 [1,2]）、区间字符串（如 "3-8"）或逗号串（如 "1,2,5-7"）。',
+                  anyOf: [
+                    { type: 'array', items: { type: 'integer' } },
+                    { type: 'string' },
+                  ],
+                },
+                topic_id: { type: 'string', description: '并入已有话题/任务会话：task_id（也接受唯一 session_id 或精确标题）。给了它就不用 title。' },
+                title: { type: 'string', description: '新建话题时的标题（没有对应已有会话的一次性事项，如“建行刷刷乐提醒”）。' },
+                description: { type: 'string', description: '新建话题的说明/范围。' },
+                keywords: KEYWORDS_PROPERTY,
+                summary: { type: 'string', description: '可选：已有摘要。' },
+                continuation: { type: 'string', description: '可选：交给新话题会话继续处理的事项。' },
+              },
+              required: ['turns'],
+              additionalProperties: false,
+            },
+          },
+          assemble: { type: 'boolean', description: '是否开内部 assembler 拼装新主会话交接摘要；默认 true。' },
+        },
+        ['moves'],
+      ),
+      async (args, exec) => requireTopics().offloadTopics(args, exec),
+    ),
+    makeTool(
+      'arisu_main_rewind',
+      '仅用 DSH fork 把主会话回退指定回合并切换主会话映射（不创建新话题）。用于主会话已经通过 arisu_topic_send 把消息路由到已有会话后清理主会话上下文，或手工压缩主会话尾部。drop_turns 可以等于当前主会话的回合总数（全量回退，新主会话只剩话题目录与交接摘要）。',
+      OBJ(
+        {
+          drop_turns: { type: 'number', description: '从主会话尾部回退的回合数，默认 1。' },
+          reason: { type: 'string', description: '回退原因，用于日志与交接。' },
+          assemble: { type: 'boolean', description: '是否开内部会话拼装交接摘要；默认 false。' },
+          suppress_reply: { type: 'boolean', description: '是否抑制旧主会话当前回合自动回复；默认 true。' },
+          topic_ids: { type: 'array', items: { type: 'string' }, description: '相关话题 id，写入交接信息。' },
+        },
+      ),
+      async (args, exec) => requireTopics().rewindMain(args, exec),
+    ),
+  ]
+}
+
 function mainTools(deps: ToolsDeps): ToolDefinitionLike[] {
   return [
     makeTool(
       'arisu_notify',
       '向用户 Telegram 发送一条主动消息。仅在任务报告、定时器或系统事件触发的回合里需要联系用户时调用；收到用户消息的回合会自动发送最终回复，不需要调用此工具。保持消息简短、具体、只在有价值或需要用户行动时发送。',
       OBJ({ text: { type: 'string', description: '要发送给用户的文本。' } }, ['text']),
-      async (args) => {
+      async (args, exec) => {
         const text = String(args.text ?? '').trim()
         if (!text) throw new Error('text 不能为空')
-        const result = await deps.notifyUser(text)
+        const sessionId = exec?.agent?.id ? String(exec.agent.id) : undefined
+        const result = await deps.notifyUser(text, sessionId ? { sessionId, role: 'main' } : undefined)
         return { ok: true, ...result }
       },
     ),
+    ...topicTools(deps),
     makeTool(
       'arisu_task_start',
-      '创建一个独立的 DSH 任务会话并立即执行一个具体任务；返回 task_id 和 session_id 后立即返回，不占用主会话上下文。任务结果会以任务报告形式回到主会话。适用于耗时、需要大量工具调用或产生大量输出的工作。',
+      '创建一个独立的 DSH 一次性任务会话并立即执行一个具体任务；返回 task_id 和 DSH 原生 session_id 后立即返回，不占用主会话上下文。任务结果会以任务报告形式回到主会话。适用于耗时、需要大量工具调用或产生大量输出的工作；需要持续对话的话题请用 arisu_topic_create。',
       OBJ(
         {
           title: { type: 'string', description: '简短任务标题。' },
@@ -258,7 +415,25 @@ function mainTools(deps: ToolsDeps): ToolDefinitionLike[] {
   ]
 }
 
-function taskTools(deps: ToolsDeps, taskId: string): ToolDefinitionLike[] {
+function taskTools(deps: ToolsDeps, task: { id: string; kind?: string }): ToolDefinitionLike[] {
+  if (task.kind === 'topic') {
+    return [
+      makeTool(
+        'arisu_topic_update',
+        '更新当前话题会话的路由元数据（省略 topic_id 即更新自身）。keywords 用于后续自动路由匹配；summary 用于概括当前进展与结论；范围变化时更新 description。',
+        OBJ(
+          {
+            title: { type: 'string', description: '新标题。' },
+            description: { type: 'string', description: '新的话题说明。' },
+            keywords: KEYWORDS_PROPERTY,
+            summary: { type: 'string', description: '新的进展/结论摘要。' },
+          },
+        ),
+        async (args, exec) => requireTopicHooks(deps).updateTopic(args, exec),
+      ),
+      ...memoryTools(deps),
+    ]
+  }
   return [
     makeTool(
       'arisu_report',
@@ -276,7 +451,20 @@ function taskTools(deps: ToolsDeps, taskId: string): ToolDefinitionLike[] {
         },
         ['status'],
       ),
-      async (args) => deps.tasks.handleTaskReport(taskId, args),
+      async (args) => deps.tasks.handleTaskReport(task.id, args),
+    ),
+    makeTool(
+      'arisu_topic_update',
+      '更新当前任务会话的路由元数据（省略 topic_id 即更新自身），便于之后用户消息正确路由。',
+      OBJ(
+        {
+          title: { type: 'string', description: '新标题。' },
+          description: { type: 'string', description: '新的任务说明。' },
+          keywords: KEYWORDS_PROPERTY,
+          summary: { type: 'string', description: '新的进展/结论摘要。' },
+        },
+      ),
+      async (args, exec) => requireTopicHooks(deps).updateTopic(args, exec),
     ),
     ...memoryTools(deps).filter(tool => tool.name === 'arisu_skill_manage'),
   ]
@@ -285,7 +473,10 @@ function taskTools(deps: ToolsDeps, taskId: string): ToolDefinitionLike[] {
 export function buildTools(deps: ToolsDeps): (role: RoleDescriptor) => ToolDefinitionLike[] {
   return (role) => {
     if (role.role === 'main') return mainTools(deps)
-    if (role.role === 'task') return taskTools(deps, role.task.id)
+    if (role.role === 'task') {
+      if (role.task.kind === 'topic') return taskTools(deps, { id: role.task.id, kind: 'topic' })
+      return taskTools(deps, { id: role.task.id, kind: role.task.kind })
+    }
     return memoryTools(deps)
   }
 }

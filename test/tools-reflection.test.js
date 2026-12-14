@@ -51,16 +51,31 @@ test('tools expose memory and skill management and return structured errors', as
   const mainTools = build({ role: 'main', sessionId: 'arisu-main', preset: 'arisu-main', title: 'Arisu' })
   assert.ok(mainTools.some(t => t.name === 'arisu_notify'))
   assert.ok(mainTools.some(t => t.name === 'arisu_schedule_create'))
+  assert.ok(mainTools.some(t => t.name === 'arisu_topic_create'))
+  assert.ok(mainTools.some(t => t.name === 'arisu_topic_send'))
+  assert.ok(mainTools.some(t => t.name === 'arisu_offload_topic'))
+  assert.ok(mainTools.some(t => t.name === 'arisu_offload_topics'))
+  assert.ok(mainTools.some(t => t.name === 'arisu_main_rewind'))
   const taskTools = build({ role: 'task', sessionId: 's', preset: 'arisu-task', task: { id: 't1' } })
   assert.ok(taskTools.some(t => t.name === 'arisu_report'))
+  const topicTools = build({ role: 'task', sessionId: 's', preset: 'arisu-task', task: {
+    id: 't2', title: 'topic', prompt: 'p', kind: 'topic', status: 'active', createdAt: 1, updatedAt: 1, scheduleIds: [],
+  } })
+  assert.ok(topicTools.some(t => t.name === 'arisu_topic_update'))
+  assert.ok(!topicTools.some(t => t.name === 'arisu_report'))
 })
 
 test('ReflectionManager enqueues, runs reflection session, and logs correction', async () => {
   const { config, logger, state } = await setup()
   const sentPrompts = []
   const archived = []
+  let reflectionCounter = 0
   const sessions = {
-    ensureSession: async () => ({ agent: {}, created: true }),
+    ensureSession: async (options) => {
+      const sessionId = `session-reflect-test-${++reflectionCounter}`
+      await options.onCreated?.(sessionId)
+      return { agent: {}, sessionId, created: true }
+    },
     sendPrompt: async (sessionId, requestId, text) => {
       sentPrompts.push({ sessionId, requestId, text })
       // Simulate the reflection turn finishing asynchronously.
@@ -95,7 +110,7 @@ test('ReflectionManager enqueues, runs reflection session, and logs correction',
     lifetime: new AbortController().signal,
   })
   reflection.maybeAfterMainTurn({
-    sessionId: config.mainSessionId,
+    sessionId: 'session-main-test',
     role: 'main',
     turn: 1,
     finalText: '好的，以后用短回答',
@@ -114,10 +129,12 @@ test('ReflectionManager enqueues, runs reflection session, and logs correction',
   }
   assert.equal(sentPrompts.length, 1)
   assert.match(sentPrompts[0].text, /不对，以后用短回答/)
+  assert.match(sentPrompts[0].sessionId, /^session-reflect-test-/)
   for (let i = 0; i < 50 && archived.length === 0; i++) {
     await new Promise(resolve => setTimeout(resolve, 20))
   }
   assert.equal(archived.length, 1)
+  assert.equal(archived[0], sentPrompts[0].sessionId)
   assert.ok(fs.existsSync(path.join(config.stateDir, 'logs', 'corrections.jsonl')))
   assert.equal(Object.keys(state.data.internalSessions).length, 0)
   await reflection.stop()

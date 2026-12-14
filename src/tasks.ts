@@ -1,6 +1,7 @@
 import type {
   ArisuConfig,
   PluginContext,
+  TaskKind,
   TaskRecord,
   TaskStatus,
   TurnInfo,
@@ -14,13 +15,17 @@ import { errorMessage, normalizeClockTime, randomId, truncate } from './util.js'
 const REPORT_STATUSES = ['completed', 'progress', 'waiting', 'blocked', 'failed', 'quiet'] as const
 type ReportStatus = typeof REPORT_STATUSES[number]
 
+const ACTIVE_STATUSES: ReadonlySet<TaskStatus> = new Set([
+  'starting', 'running', 'idle', 'active', 'waiting', 'blocked', 'scheduled',
+])
+
 export interface TaskManagerHost {
   ctx: PluginContext
   config: ArisuConfig
   state: StateStore
   logger: Logger
   sessions: SessionManager
-  notifyUser(text: string): Promise<{ chatId: string; chunks: number }>
+  notifyUser(text: string, meta?: { sessionId?: string; taskId?: string; role?: 'main' | 'task' }): Promise<{ chatId: string; chunks: number }>
 }
 
 export function buildTimingFromArgs(args: Record<string, unknown>, config: ArisuConfig): Record<string, unknown> {
@@ -74,19 +79,51 @@ function shortTitle(title: string): string {
   return truncate(clean, 120)
 }
 
+export function normalizeKeywords(value: unknown, max = 30): string[] {
+  let items: unknown[]
+  if (Array.isArray(value)) items = value
+  else if (typeof value === 'string' && value.trim()) items = value.split(/[,，;；\n]/)
+  else items = []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of items) {
+    const text = String(item ?? '').trim()
+    if (!text || text.length > 80) continue
+    const key = text.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(text)
+    if (out.length >= max) break
+  }
+  return out
+}
+
+function activityTimestamp(task: TaskRecord): number {
+  return task.lastUserMessageAt ?? task.lastActivityAt ?? task.updatedAt ?? task.createdAt
+}
+
 export class TaskManager {
   constructor(private readonly host: TaskManagerHost) {}
 
   publicTask(task: TaskRecord): Record<string, unknown> {
     return {
       task_id: task.id,
-      session_id: task.sessionId,
+      ...(task.sessionId ? { session_id: task.sessionId } : {}),
       title: task.title,
       kind: task.kind,
       status: task.status,
       schedule_ids: [...task.scheduleIds],
+      ...(task.description ? { description: task.description } : {}),
+      ...(task.keywords && task.keywords.length > 0 ? { keywords: [...task.keywords] } : {}),
+      ...(task.summary ? { summary: task.summary } : {}),
       ...(task.lastReport ? { last_report: task.lastReport } : {}),
       ...(task.lastRunAt ? { last_run_at: task.lastRunAt } : {}),
+      ...(task.lastUserMessageAt ? { last_user_message_at: task.lastUserMessageAt } : {}),
+      ...(task.archivedAt ? { archived_at: task.archivedAt } : {}),
+      ...(task.archivedReason ? { archived_reason: task.archivedReason } : {}),
+      ...(task.referenceSessionIds && task.referenceSessionIds.length > 0
+        ? { reference_session_ids: [...task.referenceSessionIds] }
+        : {}),
       ...(task.error ? { error: task.error } : {}),
       created_at: task.createdAt,
       updated_at: task.updatedAt,
@@ -101,19 +138,57 @@ export class TaskManager {
     return Object.values(this.host.state.data.tasks).find(task => task.sessionId === sessionId)
   }
 
+  findByReference(input: string): TaskRecord | undefined {
+    const key = input.trim()
+    if (!key) return undefined
+    const direct = this.host.state.data.tasks[key]
+    if (direct) return direct
+    const tasks = Object.values(this.host.state.data.tasks)
+    const bySession = tasks.find(task => task.sessionId === key)
+    if (bySession) return bySession
+    if (key.length >= 8) {
+      const bySessionPrefix = tasks.filter(task => task.sessionId?.startsWith(key))
+      if (bySessionPrefix.length === 1) return bySessionPrefix[0]
+    }
+    const byExactTitle = tasks.filter(task => task.title === key)
+    if (byExactTitle.length === 1) return byExactTitle[0]
+    return undefined
+  }
+
   list(status?: string): TaskRecord[] {
     return Object.values(this.host.state.data.tasks)
       .filter(task => !status || task.status === status)
       .sort((a, b) => b.updatedAt - a.updatedAt)
   }
 
-  private async ensureTaskSession(task: TaskRecord): Promise<any> {
-    return this.host.sessions.ensureSession({
+  listTopics(options: { includeArchived?: boolean; kind?: TaskKind; limit?: number } = {}): TaskRecord[] {
+    return Object.values(this.host.state.data.tasks)
+      .filter(task => !options.kind || task.kind === options.kind)
+      .filter(task => options.includeArchived || (task.status !== 'archived' && task.status !== 'cancelled'))
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, options.limit ?? 50)
+  }
+
+  private async ensureTaskSession(task: TaskRecord): Promise<string> {
+    const ensured = await this.host.sessions.ensureSession({
       sessionId: task.sessionId,
       preset: 'arisu-task',
-      title: `Arisu · ${shortTitle(task.title)}`,
+      title: `${task.kind === 'topic' ? 'Arisu 话题' : 'Arisu'} · ${shortTitle(task.title)}`,
       retries: 3,
+      onCreated: async (sessionId) => {
+        this.host.state.mutate(data => {
+          const stored = data.tasks[task.id] ?? task
+          stored.sessionId = sessionId
+          stored.updatedAt = Date.now()
+          data.tasks[stored.id] = stored
+        })
+        task.sessionId = sessionId
+        task.updatedAt = Date.now()
+        await this.host.state.save()
+      },
     })
+    task.sessionId = ensured.sessionId
+    return ensured.sessionId
   }
 
   async startOneOff(title: string, prompt: string): Promise<Record<string, unknown>> {
@@ -122,29 +197,32 @@ export class TaskManager {
     if (!cleanTitle) throw new Error('title 不能为空')
     if (!cleanPrompt) throw new Error('prompt 不能为空')
     const taskId = randomId('t-')
+    const now = Date.now()
     const task: TaskRecord = {
       id: taskId,
-      sessionId: randomId('arisu-task-'),
       title: shortTitle(cleanTitle),
       prompt: cleanPrompt,
+      description: truncate(cleanPrompt, 600),
+      keywords: normalizeKeywords([cleanTitle]),
       kind: 'one-off',
       status: 'starting',
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
+      createdAt: now,
+      updatedAt: now,
+      lastActivityAt: now,
       scheduleIds: [],
     }
     this.host.state.mutate(data => { data.tasks[task.id] = task })
     await this.host.state.save()
     try {
-      await this.ensureTaskSession(task)
-      await this.host.sessions.sendPrompt(task.sessionId, `arisu:task-start:${task.id}`, task.prompt, 'queue')
+      const sessionId = await this.ensureTaskSession(task)
+      await this.host.sessions.sendPrompt(sessionId, `arisu:task-start:${task.id}`, task.prompt, 'queue')
       this.host.state.mutate(() => {
         task.status = 'running'
         task.updatedAt = Date.now()
       })
       await this.host.state.save()
-      this.host.logger.info(`启动一次性任务 ${task.id}（${task.title}）会话 ${task.sessionId}`)
-      this.host.logger.appendJsonl('tasks.jsonl', { type: 'start', taskId: task.id, sessionId: task.sessionId, title: task.title })
+      this.host.logger.info(`启动一次性任务 ${task.id}（${task.title}）会话 ${sessionId}`)
+      this.host.logger.appendJsonl('tasks.jsonl', { type: 'start', taskId: task.id, sessionId, title: task.title })
       return { ok: true, task: this.publicTask(task) }
     } catch (error) {
       task.status = 'failed'
@@ -156,6 +234,150 @@ export class TaskManager {
     }
   }
 
+  async createTopic(input: {
+    title: string
+    description?: string
+    prompt?: string
+    keywords?: unknown
+    summary?: string
+    referenceSessionIds?: string[]
+    originSessionId?: string
+    /** True when the initial request came from the user (affects 5-day activity and idle timer). */
+    countAsUserMessage?: boolean
+  }): Promise<{ task: TaskRecord; sessionId: string }> {
+    const title = input.title.trim()
+    if (!title) throw new Error('title 不能为空')
+    const now = Date.now()
+    const taskId = randomId('t-')
+    const description = input.description?.trim() || input.prompt?.trim() || undefined
+    const task: TaskRecord = {
+      id: taskId,
+      title: shortTitle(title),
+      prompt: input.prompt?.trim() || description || title,
+      kind: 'topic',
+      status: 'active',
+      createdAt: now,
+      updatedAt: now,
+      lastActivityAt: now,
+      ...(input.countAsUserMessage === false ? {} : { lastUserMessageAt: now }),
+      ...(description ? { description: truncate(description, 2000) } : {}),
+      keywords: normalizeKeywords(input.keywords ?? [title]),
+      ...(input.summary ? { summary: truncate(input.summary.trim(), 2000) } : {}),
+      ...(input.referenceSessionIds && input.referenceSessionIds.length > 0
+        ? { referenceSessionIds: [...input.referenceSessionIds].filter(Boolean) }
+        : {}),
+      ...(input.originSessionId ? { originSessionId: input.originSessionId } : {}),
+      scheduleIds: [],
+    }
+    this.host.state.mutate(data => { data.tasks[task.id] = task })
+    await this.host.state.save()
+    let sessionId: string
+    try {
+      sessionId = await this.ensureTaskSession(task)
+    } catch (error) {
+      this.host.state.mutate(data => { delete data.tasks[task!.id] })
+      await this.host.state.save().catch(() => {})
+      throw error
+    }
+    this.host.logger.info(`创建话题会话 ${task.id}（${task.title}）↔ ${sessionId}`)
+    this.host.logger.appendJsonl('tasks.jsonl', {
+      type: 'topic_create',
+      taskId: task.id,
+      sessionId,
+      title: task.title,
+      keywords: task.keywords,
+      referenceSessionIds: task.referenceSessionIds,
+    })
+    return { task, sessionId }
+  }
+
+  async updateTask(
+    taskId: string,
+    patch: {
+      title?: string
+      description?: string
+      keywords?: unknown
+      summary?: string
+      status?: TaskStatus
+      archivedReason?: TaskRecord['archivedReason']
+    },
+  ): Promise<TaskRecord> {
+    const task = this.get(taskId)
+    if (!task) throw new Error(`任务/话题 ${taskId} 不存在`)
+    if (typeof patch.title === 'string' && patch.title.trim()) task.title = shortTitle(patch.title)
+    if (typeof patch.description === 'string') task.description = truncate(patch.description.trim(), 2000) || undefined
+    if (patch.keywords !== undefined) task.keywords = normalizeKeywords(patch.keywords)
+    if (typeof patch.summary === 'string') task.summary = truncate(patch.summary.trim(), 2000) || undefined
+    if (patch.status !== undefined) {
+      const allowed: TaskStatus[] = [
+        'active', 'running', 'idle', 'waiting', 'blocked', 'failed', 'completed',
+        'scheduled', 'cancelled', 'archived', 'starting',
+      ]
+      if (!allowed.includes(patch.status)) throw new Error(`status 不合法：${patch.status}`)
+      task.status = patch.status
+      if (patch.status === 'archived') {
+        task.archivedAt = Date.now()
+        task.archivedReason = patch.archivedReason ?? 'manual'
+      } else if (task.archivedAt) {
+        delete task.archivedAt
+        delete task.archivedReason
+      }
+    }
+    task.updatedAt = Date.now()
+    task.lastActivityAt = task.updatedAt
+    await this.host.state.save()
+    this.host.logger.appendJsonl('tasks.jsonl', { type: 'task_update', taskId: task.id, fields: Object.keys(patch) })
+    return task
+  }
+
+  async sendToTask(
+    taskId: string,
+    text: string,
+    options: {
+      requestId: string
+      mode?: 'queue' | 'steer'
+      telegramChats?: string[]
+      correction?: boolean
+      userId?: string
+      countAsUserMessage?: boolean
+      /** Text used for correction detection when the actual prompt is a composed context wrapper. */
+      pendingText?: string
+    },
+  ): Promise<{ task: TaskRecord; sessionId: string }> {
+    const task = this.get(taskId)
+    if (!task) throw new Error(`任务/话题 ${taskId} 不存在`)
+    if (task.status === 'archived' || task.status === 'cancelled') {
+      throw new Error(`任务/话题 ${task.id} 已归档或取消，不能继续发送消息`)
+    }
+    const clean = text.trim()
+    if (!clean) throw new Error('message 不能为空')
+    const sessionId = await this.ensureTaskSession(task)
+    const now = Date.now()
+    if (options.countAsUserMessage !== false) {
+      task.lastUserMessageAt = now
+      if (task.kind === 'topic' && (task.status === 'idle' || task.status === 'waiting' || task.status === 'blocked' || task.status === 'failed')) {
+        task.status = 'active'
+        delete task.error
+      }
+      else if (task.kind !== 'topic' && (task.status === 'completed' || task.status === 'idle')) task.status = 'running'
+    }
+    task.lastActivityAt = now
+    task.updatedAt = now
+    await this.host.state.save()
+    const chats = options.telegramChats ?? []
+    if (chats.length > 0) {
+      await this.host.sessions.sendPromptWithTelegram(sessionId, options.requestId, clean, chats, {
+        mode: options.mode ?? 'queue',
+        text: options.pendingText ?? clean,
+        correction: options.correction,
+        userId: options.userId,
+      })
+    } else {
+      await this.host.sessions.sendPrompt(sessionId, options.requestId, clean, options.mode ?? 'queue')
+    }
+    return { task, sessionId }
+  }
+
   async createSchedule(args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const title = String(args.title ?? '').trim()
     const prompt = String(args.prompt ?? '').trim()
@@ -165,27 +387,32 @@ export class TaskManager {
     const baseTaskId = typeof args.task_id === 'string' && args.task_id.trim() ? args.task_id.trim() : undefined
     let task: TaskRecord | undefined
     let createdTask = false
+    let sessionId: string
     if (baseTaskId) {
       task = this.get(baseTaskId)
       if (!task) throw new Error(`任务 ${baseTaskId} 不存在`)
+      sessionId = await this.ensureTaskSession(task)
     } else {
       const taskId = randomId('t-')
+      const now = Date.now()
       task = {
         id: taskId,
-        sessionId: randomId('arisu-task-'),
         title: shortTitle(title),
         prompt,
+        description: truncate(prompt, 600),
+        keywords: normalizeKeywords([title]),
         kind: 'scheduled',
         status: 'scheduled',
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
+        createdAt: now,
+        updatedAt: now,
+        lastActivityAt: now,
         scheduleIds: [],
       }
       createdTask = true
       this.host.state.mutate(data => { data.tasks[task!.id] = task! })
       await this.host.state.save()
       try {
-        await this.ensureTaskSession(task)
+        sessionId = await this.ensureTaskSession(task)
       } catch (error) {
         this.host.state.mutate(data => { delete data.tasks[task!.id] })
         await this.host.state.save().catch(() => {})
@@ -201,7 +428,7 @@ export class TaskManager {
           title: scheduleTitle,
           prompt: schedulePrompt,
           timing,
-          target: { kind: 'session', sessionId: task.sessionId },
+          target: { kind: 'session', sessionId },
         },
         undefined,
       )
@@ -210,7 +437,7 @@ export class TaskManager {
         this.host.state.mutate(data => { delete data.tasks[task!.id] })
         await this.host.state.save().catch(() => {})
         try {
-          await this.host.ctx.workspaceRegistry.archiveSession?.(task.sessionId)
+          await this.host.ctx.workspaceRegistry.archiveSession?.(sessionId)
         } catch {
           // best effort cleanup
         }
@@ -222,12 +449,12 @@ export class TaskManager {
     if (task.kind === 'scheduled') task.status = 'scheduled'
     task.updatedAt = Date.now()
     await this.host.state.save()
-    this.host.logger.info(`创建定时计划 ${scheduleId}（${scheduleTitle}）→ 任务 ${task.id} 会话 ${task.sessionId}`)
+    this.host.logger.info(`创建定时计划 ${scheduleId}（${scheduleTitle}）→ 任务 ${task.id} 会话 ${sessionId}`)
     this.host.logger.appendJsonl('tasks.jsonl', {
       type: 'schedule_create',
       taskId: task.id,
       scheduleId,
-      sessionId: task.sessionId,
+      sessionId,
       title: scheduleTitle,
       timing,
     })
@@ -259,14 +486,18 @@ export class TaskManager {
       ...(active === undefined ? {} : { active }),
     })
     const items: any[] = Array.isArray(result?.items) ? result.items : []
-    const taskBySession = new Map(Object.values(this.host.state.data.tasks).map(task => [task.sessionId, task]))
+    const taskBySession = new Map(
+      Object.values(this.host.state.data.tasks)
+        .filter((task): task is TaskRecord & { sessionId: string } => Boolean(task.sessionId))
+        .map(task => [task.sessionId, task]),
+    )
     const out: Record<string, unknown>[] = []
     for (const item of items) {
       const targetSessionId = item?.target?.kind === 'session' ? item.target.sessionId : undefined
       if (!targetSessionId) continue
       const task = taskBySession.get(targetSessionId)
       const internal = this.host.state.data.internalSessions[targetSessionId]
-      const isMain = targetSessionId === this.host.config.mainSessionId
+      const isMain = targetSessionId === this.host.state.data.roleSessions.main
       if (!task && !internal && !isMain) continue
       out.push({
         schedule_id: item.id ?? item.record?.id,
@@ -321,12 +552,14 @@ export class TaskManager {
         this.host.logger.warn(`取消任务 ${task.id} 的定时计划 ${scheduleId} 失败：${errorMessage(error)}`)
       }
     }
-    try {
-      const agent = this.host.ctx.agents.get(task.sessionId)
-      if (agent?.cancel) agent.cancel({ kind: 'user' })
-      else await this.host.ctx.sessionController.cancel?.({ sessionId: task.sessionId })
-    } catch (error) {
-      this.host.logger.warn(`中止任务 ${task.id} 的会话失败：${errorMessage(error)}`)
+    if (task.sessionId) {
+      try {
+        const agent = this.host.ctx.agents.get(task.sessionId)
+        if (agent?.cancel) agent.cancel({ kind: 'user' })
+        else await this.host.ctx.sessionController.cancel?.({ sessionId: task.sessionId })
+      } catch (error) {
+        this.host.logger.warn(`中止任务 ${task.id} 的会话失败：${errorMessage(error)}`)
+      }
     }
     task.scheduleIds = []
     task.status = 'cancelled'
@@ -337,15 +570,11 @@ export class TaskManager {
   }
 
   async messageTask(taskId: string, message: string): Promise<Record<string, unknown>> {
-    const task = this.get(taskId)
-    if (!task) throw new Error(`任务 ${taskId} 不存在`)
-    const text = message.trim()
-    if (!text) throw new Error('message 不能为空')
-    await this.host.sessions.sendPrompt(task.sessionId, `arisu:task-msg:${task.id}:${randomId()}`, text, 'queue')
-    if (task.kind === 'one-off' && task.status !== 'cancelled') task.status = 'running'
-    task.updatedAt = Date.now()
-    await this.host.state.save()
-    return { ok: true, task: this.publicTask(task) }
+    const result = await this.sendToTask(taskId, message, {
+      requestId: `arisu:task-msg:${taskId}:${randomId()}`,
+      mode: 'queue',
+    })
+    return { ok: true, task: this.publicTask(result.task) }
   }
 
   async handleTaskReport(taskId: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -364,8 +593,14 @@ export class TaskManager {
       task.lastReport = { at: now, status, summary }
     }
     task.lastRunAt = now
+    task.lastActivityAt = now
     task.updatedAt = now
-    if (task.kind === 'one-off') {
+    if (task.kind === 'topic') {
+      if (status === 'blocked') task.status = 'blocked'
+      else if (status === 'waiting') task.status = 'waiting'
+      else if (status === 'failed') task.error = summary || '任务失败'
+      else if (task.status === 'blocked' || task.status === 'waiting') task.status = 'active'
+    } else if (task.kind === 'one-off') {
       if (status === 'completed') task.status = 'completed'
       else if (status === 'blocked') task.status = 'blocked'
       else if (status === 'failed') task.status = 'failed'
@@ -387,7 +622,11 @@ export class TaskManager {
       const message = userMessage ?? summary ?? `[${task.title}] ${status}`
       if (message.trim()) {
         try {
-          const sent = await this.host.notifyUser(message)
+          const sent = await this.host.notifyUser(message, {
+            sessionId: task.sessionId,
+            taskId: task.id,
+            role: 'task',
+          })
           notifyResult = { ok: true, ...sent }
         } catch (error) {
           notifyResult = { ok: false, error: errorMessage(error) }
@@ -397,7 +636,7 @@ export class TaskManager {
     }
     let forwarded = false
     let forwardError: string | undefined
-    if (status !== 'quiet' && summary) {
+    if (task.kind !== 'topic' && status !== 'quiet' && summary) {
       const requestId = `arisu:task-report:${task.id}:${now}:${randomId()}`
       const content = `[Arisu 任务报告] ${task.title}（task=${task.id}, kind=${task.kind}, status=${status}）\n${summary}`
       try {
@@ -422,10 +661,27 @@ export class TaskManager {
   async handleTurnEnd(turn: TurnInfo): Promise<void> {
     const task = this.getBySession(turn.sessionId)
     if (!task) return
+    // History imports only carry archived context into the thread; they are not task runs.
+    if (turn.historyImport) return
     const now = Date.now()
     task.lastRunAt = now
+    task.lastActivityAt = now
     task.updatedAt = now
+    if (turn.finalText.trim()) task.lastAssistantMessageAt = now
     const reasonKind = turn.reason?.kind
+    if (task.kind === 'topic') {
+      if (reasonKind === 'error' || reasonKind === 'aborted') {
+        task.error = reasonKind === 'aborted'
+          ? '话题回合被中止'
+          : `话题执行出错：${errorMessage(turn.reason?.error ?? 'unknown error')}`
+      }
+      if (task.status === 'starting') task.status = 'active'
+      if (task.status !== 'blocked' && task.status !== 'waiting' && task.status !== 'failed') {
+        task.status = task.status === 'archived' ? 'archived' : 'active'
+      }
+      await this.host.state.save().catch(() => {})
+      return
+    }
     if (!turn.reportedExplicitly) {
       if (reasonKind === 'error' || reasonKind === 'aborted') {
         const errorText = reasonKind === 'aborted'
@@ -433,7 +689,7 @@ export class TaskManager {
           : `任务执行出错：${errorMessage(turn.reason?.error ?? 'unknown error')}`
         task.error = errorText
         await this.handleTaskReport(task.id, {
-          status: reasonKind === 'aborted' ? 'failed' : 'failed',
+          status: 'failed',
           summary: errorText,
         }).catch(error => this.host.logger.warn(`记录任务 ${task.id} 错误失败：${errorMessage(error)}`))
       } else if (turn.finalText.trim()) {
@@ -458,15 +714,111 @@ export class TaskManager {
     await this.host.state.save().catch(() => {})
   }
 
+  activeRoutingCandidates(now = Date.now()): TaskRecord[] {
+    const maxAgeMs = this.host.config.lifecycle.maxContinueDays * 86400_000
+    return Object.values(this.host.state.data.tasks).filter(task => {
+      if (!['topic', 'one-off', 'scheduled'].includes(task.kind)) return false
+      if (!ACTIVE_STATUSES.has(task.status)) return false
+      if (task.kind === 'scheduled') return true
+      if (task.archivedReason === 'expired') return false
+      const base = activityTimestamp(task)
+      if (task.kind === 'topic') return now - base <= maxAgeMs
+      // one-off tasks: only route while recently active
+      return ['running', 'waiting', 'blocked', 'idle', 'active', 'starting'].includes(task.status) && now - base <= maxAgeMs
+    })
+  }
+
+  referenceRoutingCandidates(now = Date.now()): TaskRecord[] {
+    const maxAgeMs = this.host.config.lifecycle.maxContinueDays * 86400_000
+    return Object.values(this.host.state.data.tasks).filter(task => {
+      if (task.kind !== 'topic' && task.kind !== 'one-off') return false
+      if (task.status === 'cancelled') return false
+      if (task.status === 'archived' && task.archivedReason !== 'expired') return false
+      const base = activityTimestamp(task)
+      return task.archivedReason === 'expired' || now - base > maxAgeMs
+    })
+  }
+
+  async archiveExpired(now = Date.now()): Promise<TaskRecord[]> {
+    const maxAgeMs = this.host.config.lifecycle.maxContinueDays * 86400_000
+    const changed: TaskRecord[] = []
+    for (const task of Object.values(this.host.state.data.tasks)) {
+      if (task.kind !== 'topic' && task.kind !== 'one-off') continue
+      if (task.status === 'archived' || task.status === 'cancelled') continue
+      const base = activityTimestamp(task)
+      if (now - base <= maxAgeMs) continue
+      task.status = 'archived'
+      task.archivedReason = 'expired'
+      task.archivedAt = now
+      task.updatedAt = now
+      changed.push(task)
+    }
+    if (changed.length > 0) {
+      await this.host.state.save()
+      for (const task of changed) {
+        this.host.logger.appendJsonl('tasks.jsonl', {
+          type: 'expire',
+          taskId: task.id,
+          sessionId: task.sessionId,
+          title: task.title,
+        })
+      }
+      this.host.logger.info(`已将 ${changed.length} 个超过 ${this.host.config.lifecycle.maxContinueDays} 天的会话标记为仅作参考`)
+    }
+    return changed
+  }
+
+  async markTaskActivity(taskId: string, at = Date.now(), options: { user?: boolean } = {}): Promise<void> {
+    const task = this.get(taskId)
+    if (!task) return
+    task.lastActivityAt = at
+    task.updatedAt = at
+    if (options.user) {
+      task.lastUserMessageAt = at
+      if (task.kind === 'topic' && (task.status === 'idle' || task.status === 'waiting')) task.status = 'active'
+    }
+    await this.host.state.save().catch(() => {})
+  }
+
+  async markIdleHandled(taskId: string, at = Date.now()): Promise<void> {
+    const task = this.get(taskId)
+    if (!task) return
+    task.idleHandledAt = at
+    task.updatedAt = at
+    await this.host.state.save().catch(() => {})
+  }
+
   formatTasksText(): string {
-    const tasks = this.list().slice(0, 20)
-    if (tasks.length === 0) return '当前没有 Arisu 托管的任务。'
+    const tasks = this.list().slice(0, 30)
+    if (tasks.length === 0) return '当前没有 Arisu 托管的任务或话题。'
     const lines = tasks.map(task => {
       const report = task.lastReport ? `；最近：${task.lastReport.status} ${truncate(task.lastReport.summary, 80)}` : ''
       const schedules = task.scheduleIds.length > 0 ? `；计划 ${task.scheduleIds.length}` : ''
-      return `• ${task.title} (${task.id}) — ${task.kind}/${task.status}${schedules}${report}`
+      const summary = task.summary ? `；摘要：${truncate(task.summary.replace(/\s+/g, ' '), 60)}` : ''
+      return `• ${task.title} (${task.id}) — ${task.kind}/${task.status}${schedules}${summary}${report}`
     })
-    return `Arisu 托管任务（${tasks.length}）：\n${lines.join('\n')}`
+    return `Arisu 托管任务/话题（${tasks.length}）：\n${lines.join('\n')}`
+  }
+
+  formatTopicsText(now = Date.now()): string {
+    const tasks = Object.values(this.host.state.data.tasks)
+      .filter(task => task.status !== 'cancelled')
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 30)
+    if (tasks.length === 0) return '当前没有 Arisu 托管的话题/任务会话。'
+    const age = (task: TaskRecord) => {
+      const minutes = Math.max(0, Math.round((now - activityTimestamp(task)) / 60_000))
+      if (minutes < 120) return `${minutes}分钟前`
+      const hours = Math.round(minutes / 60)
+      if (hours < 48) return `${hours}小时前`
+      return `${Math.round(hours / 24)}天前`
+    }
+    const lines = tasks.map(task => {
+      const kw = task.keywords && task.keywords.length > 0 ? `｜关键词：${task.keywords.slice(0, 5).join('、')}` : ''
+      const summary = task.summary ? `\n   摘要：${truncate(task.summary.replace(/\s+/g, ' '), 100)}` : ''
+      return `• [${task.id}] ${task.title}（${task.kind}/${task.status}，${age(task)}，session=${task.sessionId ?? '未建立'}）${kw}${summary}`
+    })
+    return `Arisu 话题/任务会话（${tasks.length}）：\n${lines.join('\n')}\n\n手动命令：/route <id> <文本>，/switch <id>，/auto，/new <标题> | <文本>`
   }
 }
 

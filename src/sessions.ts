@@ -1,6 +1,5 @@
 import type {
   ArisuConfig,
-  ManagedRole,
   PluginContext,
   TaskRecord,
   ToolDefinitionLike,
@@ -14,16 +13,20 @@ import {
   buildTaskInstructions,
   buildReflectionInstructions,
   buildCuratorInstructions,
+  buildAssemblerInstructions,
   buildMemorySection,
+  buildTopicDirectorySection,
   looksLikeCorrection,
 } from './prompts.js'
 import { errorMessage, pickTextBlocks, sleep } from './util.js'
+import { buildSessionTranscript, type SessionEventLike } from './sessionLog.js'
 
 export type RoleDescriptor =
-  | { role: 'main'; sessionId: string; preset: 'arisu-main'; title: string }
+  | { role: 'main'; sessionId: string; preset: 'arisu-main'; title: string; retired?: boolean }
   | { role: 'task'; sessionId: string; preset: 'arisu-task'; task: TaskRecord }
   | { role: 'reflection'; sessionId: string; preset: 'arisu-task'; title: string }
   | { role: 'curator'; sessionId: string; preset: 'arisu-task'; title: string }
+  | { role: 'assembler'; sessionId: string; preset: 'arisu-task'; title: string }
 
 interface TurnStateInternal {
   turn: number
@@ -36,6 +39,8 @@ interface TurnStateInternal {
   reportedExplicitly: boolean
   telegramChats: Set<string>
   correctionDetected: boolean
+  suppressReply: boolean
+  historyImport: boolean
 }
 
 interface AgentBinding {
@@ -54,6 +59,14 @@ export interface PendingTelegramMessage {
   correction: boolean
 }
 
+export interface CurrentTurnContext {
+  turn: number
+  userTexts: string[]
+  lastUserText: string
+  telegramChats: string[]
+  suppressReply: boolean
+}
+
 export interface SessionManagerHost {
   ctx: PluginContext
   config: ArisuConfig
@@ -66,11 +79,28 @@ export interface SessionManagerHost {
   onTurnEnd(turn: TurnInfo): Promise<void> | void
 }
 
+function emptyTurnState(turn: number): TurnStateInternal {
+  return {
+    turn,
+    startedAt: Date.now(),
+    assistantTexts: [],
+    finalText: '',
+    userTexts: [],
+    toolCalls: 0,
+    toolNames: [],
+    reportedExplicitly: false,
+    telegramChats: new Set(),
+    correctionDetected: false,
+    suppressReply: false,
+    historyImport: false,
+  }
+}
+
 export class SessionManager {
   private readonly bindings = new Map<any, AgentBinding>()
   private readonly sessionBindings = new Map<string, AgentBinding>()
   private readonly turns = new Map<string, TurnStateInternal>()
-  private readonly pendingTelegram = new Map<string, PendingTelegramMessage>()
+  private readonly pendingTelegram = new Map<string, PendingTelegramMessage[]>()
   private readonly deliveryQueue: Promise<void>[] = []
 
   constructor(private readonly host: SessionManagerHost) {}
@@ -83,15 +113,36 @@ export class SessionManager {
     return this.host.ctx
   }
 
+  get mainSessionId(): string | undefined {
+    return this.host.state.data.roleSessions.main
+  }
+
+  private optionalService(name: string): any {
+    const ctx: any = this.ctx
+    try {
+      if (typeof ctx.get === 'function') {
+        const value = ctx.get(name)
+        if (value !== undefined) return value
+      }
+    } catch {
+      // ignore optional service lookup failures
+    }
+    return ctx[name]
+  }
+
   resolveRole(sessionId: string): RoleDescriptor | undefined {
-    if (sessionId === this.config.mainSessionId) {
+    if (sessionId && sessionId === this.host.state.data.roleSessions.main) {
       return { role: 'main', sessionId, preset: 'arisu-main', title: 'Arisu' }
+    }
+    if (sessionId && (this.host.state.data.mainHistory ?? []).some(item => item.sessionId === sessionId)) {
+      return { role: 'main', sessionId, preset: 'arisu-main', title: 'Arisu · 旧主会话', retired: true }
     }
     const task = Object.values(this.host.state.data.tasks).find(item => item.sessionId === sessionId)
     if (task) return { role: 'task', sessionId, preset: 'arisu-task', task }
     const internal = this.host.state.data.internalSessions[sessionId]
     if (internal) {
       if (internal.role === 'curator') return { role: 'curator', sessionId, preset: 'arisu-task', title: internal.title }
+      if (internal.role === 'assembler') return { role: 'assembler', sessionId, preset: 'arisu-task', title: internal.title }
       return { role: 'reflection', sessionId, preset: 'arisu-task', title: internal.title }
     }
     return undefined
@@ -135,20 +186,7 @@ export class SessionManager {
     }
   }
 
-  async ensureSession(options: {
-    sessionId: string
-    preset: 'arisu-main' | 'arisu-task'
-    title: string
-    retries?: number
-  }): Promise<{ agent: any; created: boolean }> {
-    const { sessionId, preset, title } = options
-    const existing = await this.resolveAgentRaw(sessionId)
-    if (existing) {
-      await this.decorateIfManaged(existing)
-      await this.applyPermission(existing)
-      return { agent: existing, created: false }
-    }
-    const retries = Math.max(1, options.retries ?? 1)
+  private async createNativeSessionId(preset: 'arisu-main' | 'arisu-task', retries: number): Promise<string> {
     let lastError: unknown
     for (let attempt = 1; attempt <= retries; attempt++) {
       try {
@@ -159,37 +197,221 @@ export class SessionManager {
         } catch (error) {
           this.host.logger.warn(`注册工作区 ${this.config.cwd} 失败，将仅用 cwd 创建会话：${errorMessage(error)}`)
         }
+        // Omit sessionId so DSH mints its native session id (session-<uuid>) and registers it normally.
         const request = workspaceId
-          ? { workspaceId, sessionId, agentPreset: preset }
-          : { cwd: this.config.cwd, sessionId, agentPreset: preset }
+          ? { workspaceId, agentPreset: preset }
+          : { cwd: this.config.cwd, agentPreset: preset }
         const created = await this.ctx.sessionController.create(request)
-        const actualSessionId = String(created?.sessionId ?? sessionId)
-        if (actualSessionId !== sessionId) {
-          this.host.logger.warn(`创建会话 ${sessionId} 返回了不同 id：${actualSessionId}`)
-        }
-        let agent = await this.resolveAgentRaw(actualSessionId)
-        if (!agent) agent = await this.resolveManagedAgent(actualSessionId)
-        if (!agent) throw new Error(`创建会话 ${sessionId} 后未能解析出 Agent`)
-        await this.decorateIfManaged(agent)
-        try {
-          await this.ctx.sessionController.rename({ sessionId: actualSessionId, title: title.slice(0, 80) })
-        } catch (error) {
-          this.host.logger.warn(`重命名会话 ${actualSessionId} 失败：${errorMessage(error)}`)
-        }
-        await this.applyPermission(agent)
-        try {
-          await this.ctx.sessionPersistence?.flush()
-        } catch {
-          // best effort
-        }
-        this.host.logger.info(`已创建并初始化会话 ${actualSessionId}（preset=${preset}, title=${title}）`)
-        return { agent, created: true }
+        const sessionId = String(created?.sessionId ?? '')
+        if (!sessionId) throw new Error('创建会话未返回 DSH session id')
+        return sessionId
       } catch (error) {
         lastError = error
         if (attempt < retries) await sleep(500)
       }
     }
     throw lastError instanceof Error ? lastError : new Error(String(lastError))
+  }
+
+  async ensureSession(options: {
+    sessionId?: string
+    preset: 'arisu-main' | 'arisu-task'
+    title: string
+    retries?: number
+    onCreated: (sessionId: string) => Promise<void> | void
+  }): Promise<{ agent: any; sessionId: string; created: boolean }> {
+    const { preset, title } = options
+    const mappedId = options.sessionId?.trim() || undefined
+    if (mappedId) {
+      const existing = await this.resolveAgentRaw(mappedId)
+      if (existing) {
+        await this.decorateIfManaged(existing)
+        await this.applyPermission(existing)
+        return { agent: existing, sessionId: mappedId, created: false }
+      }
+      this.host.logger.warn(`映射的会话 ${mappedId} 不存在，将创建新的 DSH 原生会话（preset=${preset}）`)
+    }
+    const retries = Math.max(1, options.retries ?? 1)
+    const sessionId = await this.createNativeSessionId(preset, retries)
+    await options.onCreated(sessionId)
+    let agent: any
+    let lastError: unknown
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        agent = await this.resolveAgentRaw(sessionId)
+        if (agent) break
+      } catch (error) {
+        lastError = error
+      }
+      if (!agent && attempt < 3) await sleep(100)
+    }
+    if (!agent) {
+      throw lastError instanceof Error ? lastError : new Error(`创建会话 ${sessionId} 后未能解析出 Agent`)
+    }
+    await this.decorateIfManaged(agent)
+    try {
+      await this.ctx.sessionController.rename({ sessionId, title: title.slice(0, 80) })
+    } catch (error) {
+      this.host.logger.warn(`重命名会话 ${sessionId} 失败：${errorMessage(error)}`)
+    }
+    await this.applyPermission(agent)
+    try {
+      await this.ctx.sessionPersistence?.flush()
+    } catch {
+      // best effort
+    }
+    this.host.logger.info(`已创建并初始化会话 ${sessionId}（preset=${preset}, title=${title}）`)
+    return { agent, sessionId, created: true }
+  }
+
+  async ensureMainSession(retries = 10): Promise<{ agent: any; sessionId: string; created: boolean }> {
+    return this.ensureSession({
+      sessionId: this.mainSessionId,
+      preset: 'arisu-main',
+      title: 'Arisu',
+      retries,
+      onCreated: async (sessionId) => {
+        this.host.state.mutate(data => { data.roleSessions.main = sessionId })
+        await this.host.state.save()
+      },
+    })
+  }
+
+  async mainIdOrCreate(retries = 3): Promise<string> {
+    const mapped = this.mainSessionId
+    if (mapped) {
+      const existing = await this.resolveAgentRaw(mapped)
+      if (existing) {
+        await this.decorateIfManaged(existing)
+        return mapped
+      }
+    }
+    const ensured = await this.ensureMainSession(retries)
+    return ensured.sessionId
+  }
+
+  /**
+   * Fork the current main session at an inclusive event boundary and switch the
+   * main role mapping to the forked child. The child is decorated immediately so
+   * protected prompt sections and tools are present before its next turn.
+   */
+  async forkMain(options: {
+    atSeq: number
+    reason: string
+    /** Main-targeted schedules that belong to an offloaded topic: schedule id -> destination session id. */
+    scheduleTargets?: Record<string, string>
+  }): Promise<{ oldSessionId: string; newSessionId: string }> {
+    const oldSessionId = await this.mainIdOrCreate(3)
+    const sc = this.ctx.sessionController as any
+    if (typeof sc.fork !== 'function') throw new Error('当前 DSH 版本不支持 sessionController.fork')
+    const forkResult = await sc.fork({ sessionId: oldSessionId, atSeq: options.atSeq })
+    const newSessionId = String(forkResult?.sessionId ?? '')
+    if (!newSessionId) throw new Error('fork 主会话未返回新的 session id')
+    const now = Date.now()
+    this.host.state.mutate(data => {
+      data.roleSessions.main = newSessionId
+      data.mainHistory = [
+        { sessionId: oldSessionId, replacedAt: now, reason: options.reason, atSeq: options.atSeq },
+        ...(data.mainHistory ?? []).filter(item => item.sessionId !== oldSessionId),
+      ].slice(0, 50)
+    })
+    await this.host.state.save()
+    const agent = await this.resolveAgentRaw(newSessionId)
+    if (agent) {
+      await this.decorateIfManaged(agent)
+      await this.applyPermission(agent)
+      try {
+        await this.ctx.sessionController.rename({ sessionId: newSessionId, title: 'Arisu' })
+      } catch (error) {
+        this.host.logger.warn(`重命名 fork 主会话 ${newSessionId} 失败：${errorMessage(error)}`)
+      }
+    } else {
+      this.host.logger.warn(`fork 主会话 ${newSessionId} 暂时无法解析 Agent`)
+    }
+    try {
+      await this.ctx.sessionController.rename({ sessionId: oldSessionId, title: 'Arisu · 旧主会话' })
+    } catch {
+      // best effort; cold sessions may not be renameable at this moment
+    }
+    try {
+      await this.ctx.sessionPersistence?.flush()
+    } catch {
+      // best effort
+    }
+    await this.migrateMainSchedules(oldSessionId, newSessionId, options.scheduleTargets ?? {})
+    this.host.logger.info(`主会话已 fork 切换：${oldSessionId} -> ${newSessionId}（atSeq=${options.atSeq}，原因：${options.reason}）`)
+    return { oldSessionId, newSessionId }
+  }
+
+  /** Read the schedules whose delivery target is exactly this session. */
+  async listTargetSchedules(sessionId: string): Promise<any[]> {
+    const scheduleService: any = this.ctx.schedule
+    if (!scheduleService || typeof scheduleService.list !== 'function') return []
+    try {
+      const listed = await scheduleService.list({ limit: 100 })
+      const items: any[] = Array.isArray(listed?.items) ? listed.items : []
+      return items.filter(item => item?.target?.kind === 'session' && item.target.sessionId === sessionId)
+    } catch (error) {
+      this.host.logger.warn(`读取会话 ${sessionId} 的定时计划失败：${errorMessage(error)}`)
+      return []
+    }
+  }
+
+  /**
+   * Keep reminders and other schedules aimed at the main role following a
+   * main-session fork. Schedules created by an offloaded topic are redirected
+   * to that topic's session via `scheduleTargets` instead of being left in the
+   * new main (where they would re-introduce the archived topic on delivery).
+   */
+  private async migrateMainSchedules(
+    oldSessionId: string,
+    newSessionId: string,
+    scheduleTargets: Record<string, string> = {},
+  ): Promise<void> {
+    const scheduleService: any = this.ctx.schedule
+    if (!scheduleService || typeof scheduleService.list !== 'function' || typeof scheduleService.edit !== 'function') return
+    try {
+      const listed = await scheduleService.list({ limit: 100 })
+      const items: any[] = Array.isArray(listed?.items) ? listed.items : []
+      for (const item of items) {
+        if (item?.target?.kind !== 'session' || item.target.sessionId !== oldSessionId) continue
+        const scheduleId = String(item.id ?? item.record?.id ?? '')
+        if (!scheduleId) continue
+        const desiredSessionId = scheduleTargets[scheduleId] ?? newSessionId
+        if (desiredSessionId === oldSessionId) continue
+        try {
+          await scheduleService.edit(
+            {
+              id: scheduleId,
+              action: 'update',
+              patch: { target: { kind: 'session', sessionId: desiredSessionId } },
+            },
+            // Treat the destination as the actor so the schedule service's
+            // change notice is not injected into the freshly forked main.
+            desiredSessionId,
+          )
+          this.host.logger.info(`已将定时计划 ${scheduleId} 的目标从旧主会话 ${oldSessionId} 迁移到 ${desiredSessionId}`)
+          if (desiredSessionId !== newSessionId) {
+            let attached = false
+            this.host.state.mutate(data => {
+              const owner = Object.values(data.tasks).find(task => task.sessionId === desiredSessionId)
+              if (owner && !owner.scheduleIds.includes(scheduleId)) {
+                owner.scheduleIds.push(scheduleId)
+                owner.updatedAt = Date.now()
+                attached = true
+              }
+            })
+            if (attached) await this.host.state.save().catch(error => {
+              this.host.logger.warn(`记录话题会话的定时计划归属失败：${errorMessage(error)}`)
+            })
+          }
+        } catch (error) {
+          this.host.logger.warn(`迁移定时计划 ${scheduleId} 到 ${desiredSessionId} 失败：${errorMessage(error)}`)
+        }
+      }
+    } catch (error) {
+      this.host.logger.warn(`读取定时计划以迁移主会话目标失败：${errorMessage(error)}`)
+    }
   }
 
   async sendPrompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' = 'queue'): Promise<void> {
@@ -217,11 +439,7 @@ export class SessionManager {
   }
 
   async deliverToMain(text: string, requestId: string): Promise<void> {
-    const mainId = this.config.mainSessionId
-    const existing = await this.resolveAgentRaw(mainId)
-    if (!existing) {
-      await this.ensureSession({ sessionId: mainId, preset: 'arisu-main', title: 'Arisu', retries: 3 })
-    }
+    const mainId = await this.mainIdOrCreate(3)
     await this.sendPrompt(mainId, requestId, text, 'queue')
   }
 
@@ -246,14 +464,91 @@ export class SessionManager {
     this.deliveryQueue.push(promise)
   }
 
+  private addPending(requestId: string, message: PendingTelegramMessage): void {
+    const list = this.pendingTelegram.get(requestId) ?? []
+    list.push(message)
+    this.pendingTelegram.set(requestId, list)
+  }
+
+  private removePending(requestId: string): void {
+    this.pendingTelegram.delete(requestId)
+  }
+
   async deliverTelegramMessage(message: PendingTelegramMessage): Promise<void> {
-    this.pendingTelegram.set(message.requestId, { ...message })
+    const mainId = await this.mainIdOrCreate(3)
+    await this.deliverTelegramMessageTo(mainId, message)
+  }
+
+  async deliverTelegramMessageTo(sessionId: string, message: PendingTelegramMessage): Promise<void> {
+    this.addPending(message.requestId, { ...message })
     try {
-      await this.sendPrompt(this.config.mainSessionId, message.requestId, message.text, 'queue')
+      await this.sendPrompt(sessionId, message.requestId, message.text, 'queue')
     } catch (error) {
-      this.pendingTelegram.delete(message.requestId)
+      this.removePending(message.requestId)
       throw error
     }
+  }
+
+  /** Send a prompt to any session, associating its final reply with the given Telegram chats. */
+  async sendPromptWithTelegram(
+    sessionId: string,
+    requestId: string,
+    text: string,
+    chats: string[],
+    options: { mode?: 'queue' | 'steer'; text?: string; correction?: boolean; userId?: string } = {},
+  ): Promise<void> {
+    for (const chatId of [...new Set(chats.filter(Boolean))]) {
+      this.addPending(requestId, {
+        chatId,
+        userId: options.userId ?? '',
+        messageId: 0,
+        text: options.text ?? text,
+        requestId,
+        correction: options.correction ?? false,
+      })
+    }
+    try {
+      await this.sendPrompt(sessionId, requestId, text, options.mode ?? 'queue')
+    } catch (error) {
+      this.removePending(requestId)
+      throw error
+    }
+  }
+
+  async readSessionEvents(sessionId: string): Promise<SessionEventLike[] | undefined> {
+    const sessionQuery = this.optionalService('sessionQuery')
+    if (sessionQuery && typeof sessionQuery.readSession === 'function') {
+      try {
+        const snapshot = await sessionQuery.readSession(sessionId)
+        if (snapshot && Array.isArray(snapshot.events)) return snapshot.events
+      } catch (error) {
+        this.host.logger.warn(`读取会话 ${sessionId} 事件失败：${errorMessage(error)}`)
+      }
+    }
+    const sessionsService = this.optionalService('sessions')
+    let session = sessionsService && typeof sessionsService.get === 'function' ? sessionsService.get(sessionId) : undefined
+    if (!session) {
+      try {
+        const agent = await this.resolveAgentRaw(sessionId)
+        session = agent?.session
+      } catch {
+        // ignore
+      }
+    }
+    if (session && typeof session.snapshotEvents === 'function') {
+      try {
+        return session.snapshotEvents()
+      } catch {
+        // ignore
+      }
+    }
+    return undefined
+  }
+
+  async readSessionTranscript(sessionId: string, maxChars = 4000): Promise<string> {
+    const events = await this.readSessionEvents(sessionId)
+    if (!events) return ''
+    return buildSessionTranscript(events, maxChars)
   }
 
   async decorateIfManaged(agent: any): Promise<void> {
@@ -262,6 +557,7 @@ export class SessionManager {
     if (!sessionId) return
     const role = this.resolveRole(sessionId)
     if (!role) return
+    if (role.role === 'main' && role.retired) return
     const existing = this.bindings.get(agent)
     if (existing) return
     const previous = this.sessionBindings.get(sessionId)
@@ -295,6 +591,7 @@ export class SessionManager {
             return buildTaskInstructions(this.config, freshTask)
           }
           if (currentRole.role === 'curator') return buildCuratorInstructions(this.host.skills)
+          if (currentRole.role === 'assembler') return buildAssemblerInstructions()
           return buildReflectionInstructions()
         },
       }),
@@ -309,6 +606,23 @@ export class SessionManager {
       }),
       'memory prompt section',
     )
+    if (role.role === 'main') {
+      register(
+        () => agentCtx.systemPrompt.section({
+          name: 'arisu:topics',
+          order: 9020,
+          interpolate: false,
+          text: () => buildTopicDirectorySection(
+            Object.values(this.host.state.data.tasks),
+            {
+              manualTopicId: this.host.state.data.routing.manualTopicId,
+              mainHandoff: this.host.state.data.lifecycle.handoff,
+            },
+          ),
+        }),
+        'topic directory prompt section',
+      )
+    }
     let tools: ToolDefinitionLike[] = []
     try {
       tools = this.host.toolsForRole(role)
@@ -318,13 +632,13 @@ export class SessionManager {
     for (const tool of tools) {
       register(() => agentCtx.tools.register(tool), `tool ${tool.name}`)
     }
-    if (role.role === 'reflection' || role.role === 'curator') {
+    if (role.role === 'reflection' || role.role === 'curator' || role.role === 'assembler') {
       register(
         () => agentCtx.tools.restrict({ allow: ['read', 'glob', 'grep', 'skill'] }),
         'tool restriction',
       )
     }
-    this.host.logger.info(`已装饰托管会话 ${sessionId}（role=${role.role}）`)
+    this.host.logger.info(`已装饰托管会话 ${sessionId}（role=${role.role}${role.role === 'task' ? `, kind=${role.task.kind}` : ''}）`)
   }
 
   async decorateAllLive(): Promise<void> {
@@ -359,21 +673,32 @@ export class SessionManager {
   private ensureTurn(sessionId: string, turn: number): TurnStateInternal {
     let state = this.turns.get(sessionId)
     if (!state || state.turn !== turn) {
-      state = {
-        turn,
-        startedAt: Date.now(),
-        assistantTexts: [],
-        finalText: '',
-        userTexts: [],
-        toolCalls: 0,
-        toolNames: [],
-        reportedExplicitly: false,
-        telegramChats: new Set(),
-        correctionDetected: false,
+      // Preserve suppression/Telegram chat facts when the same turn is continued.
+      const previous = state && state.turn === turn ? state : undefined
+      state = emptyTurnState(turn)
+      if (previous) {
+        state = previous
       }
       this.turns.set(sessionId, state)
     }
     return state
+  }
+
+  getCurrentTurnContext(sessionId: string): CurrentTurnContext | undefined {
+    const state = this.turns.get(sessionId)
+    if (!state) return undefined
+    return {
+      turn: state.turn,
+      userTexts: [...state.userTexts],
+      lastUserText: state.userTexts.at(-1) ?? '',
+      telegramChats: [...state.telegramChats],
+      suppressReply: state.suppressReply,
+    }
+  }
+
+  suppressCurrentTurnReply(sessionId: string): void {
+    const state = this.turns.get(sessionId)
+    if (state) state.suppressReply = true
   }
 
   handleSessionEvent(session: any, event: any): void {
@@ -393,12 +718,17 @@ export class SessionManager {
       const text = pickTextBlocks(data.content)
       if (text) state.userTexts.push(text)
       const rpcId = data.source?.rpcId
+      if (typeof rpcId === 'string' && rpcId.startsWith('arisu:history-import:')) {
+        state.historyImport = true
+      }
       if (typeof rpcId === 'string' && this.pendingTelegram.has(rpcId)) {
-        const pending = this.pendingTelegram.get(rpcId)!
+        const pendingList = this.pendingTelegram.get(rpcId)!
         this.pendingTelegram.delete(rpcId)
-        state.telegramChats.add(pending.chatId)
-        const correction = pending.correction || looksLikeCorrection(pending.text || text)
-        if (correction) state.correctionDetected = true
+        for (const pending of pendingList) {
+          state.telegramChats.add(pending.chatId)
+          const correction = pending.correction || looksLikeCorrection(pending.text || text)
+          if (correction) state.correctionDetected = true
+        }
       }
       return
     }
@@ -429,18 +759,7 @@ export class SessionManager {
       const state = this.turns.get(sessionId)
       const current = state && state.turn === turnNumber
         ? state
-        : {
-            turn: turnNumber,
-            startedAt: Date.now(),
-            assistantTexts: [],
-            finalText: '',
-            userTexts: [],
-            toolCalls: 0,
-            toolNames: [],
-            reportedExplicitly: false,
-            telegramChats: new Set<string>(),
-            correctionDetected: false,
-          }
+        : { ...emptyTurnState(turnNumber), telegramChats: new Set<string>() }
       this.turns.delete(sessionId)
       const info: TurnInfo = {
         sessionId,
@@ -455,6 +774,8 @@ export class SessionManager {
         reportedExplicitly: current.reportedExplicitly,
         telegramChats: [...current.telegramChats],
         correctionDetected: current.correctionDetected,
+        suppressReply: current.suppressReply,
+        historyImport: current.historyImport,
         startedAt: current.startedAt,
         endedAt: Date.now(),
       }

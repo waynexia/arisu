@@ -158,6 +158,11 @@ export function clampInt(value: unknown, fallback: number, min: number, max: num
   return Math.min(max, Math.max(min, Math.floor(value)))
 }
 
+export function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.min(max, Math.max(min, value))
+}
+
 export function toStringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return []
   return value.map(item => String(item)).map(item => item.trim()).filter(Boolean)

@@ -340,6 +340,13 @@ export interface TelegramGatewayDeps {
   logger: Logger
   onMessage(message: InboundMessage): Promise<void>
   onBound?(message: InboundMessage): Promise<void> | void
+  onSent?(info: { chatId: string; messageId: number; meta: TelegramSendMeta }): Promise<void> | void
+}
+
+export interface TelegramSendMeta {
+  sessionId?: string
+  taskId?: string
+  role?: 'main' | 'task'
 }
 
 export class TelegramGateway {
@@ -367,7 +374,12 @@ export class TelegramGateway {
     return ownerBinding === 'first-user'
   }
 
-  async sendMessage(chatId: string, text: string, signal?: AbortSignal): Promise<{ chatId: string; chunks: number }> {
+  async sendMessage(
+    chatId: string,
+    text: string,
+    signal?: AbortSignal,
+    meta?: TelegramSendMeta,
+  ): Promise<{ chatId: string; chunks: number }> {
     const parts = splitText(text, 3900).filter(part => part.length > 0)
     if (parts.length === 0) return { chatId, chunks: 0 }
     let sent = 0
@@ -380,6 +392,14 @@ export class TelegramGateway {
       if (!result?.ok) {
         throw new Error(`Telegram 发送失败：${result?.description ?? result?.error_code ?? 'unknown'}`)
       }
+      const sentMessageId = Number(result?.result?.message_id ?? result?.message_id)
+      if (meta && Number.isInteger(sentMessageId) && sentMessageId > 0) {
+        try {
+          await this.deps.onSent?.({ chatId, messageId: sentMessageId, meta })
+        } catch {
+          // route recording is best effort
+        }
+      }
       this.lastSendAt.set(chatId, Date.now())
       sent += 1
     }
@@ -390,12 +410,16 @@ export class TelegramGateway {
     return this.deps.host.configuredOwnerChatId || this.state.data.telegram.ownerChatId
   }
 
-  async notifyOwner(text: string, signal?: AbortSignal): Promise<{ chatId: string; chunks: number }> {
+  async notifyOwner(
+    text: string,
+    signal?: AbortSignal,
+    meta?: TelegramSendMeta,
+  ): Promise<{ chatId: string; chunks: number }> {
     const chatId = this.ownerChatId()
     if (!chatId) throw new Error('Telegram 尚未绑定：请先在 Telegram 给 Arisu bot 发送 /start 或一条消息')
     const trimmed = text.trim()
     if (!trimmed) throw new Error('通知内容不能为空')
-    return this.sendMessage(chatId, trimmed, signal)
+    return this.sendMessage(chatId, trimmed, signal, meta)
   }
 
   async handleUpdate(update: any): Promise<void> {
@@ -424,6 +448,9 @@ export class TelegramGateway {
       text,
       messageId,
       requestId,
+      ...(typeof message.reply_to_message?.message_id === 'number'
+        ? { replyToMessageId: message.reply_to_message.message_id }
+        : {}),
     }
     const authorized = this.isAuthorized(userId, chatId)
     if (!authorized) {

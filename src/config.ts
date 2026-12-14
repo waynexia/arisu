@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { ArisuConfig } from './types.js'
-import { clampInt, deepMerge, expandHome, isPlainObject, parseJsonSafe, toStringArray } from './util.js'
+import { clampInt, clampNumber, deepMerge, expandHome, isPlainObject, parseJsonSafe, toStringArray } from './util.js'
 
 export interface ConfigLoadResult {
   config: ArisuConfig
@@ -16,7 +16,6 @@ function defaultConfig(): ArisuConfig {
     configFile: path.join(home, '.arisu', 'config.json'),
     cwd,
     stateDir: path.join(cwd, '.arisu'),
-    mainSessionId: 'arisu-main',
     timeZone: 'Asia/Shanghai',
     taskReportMaxChars: 3000,
     telegram: {
@@ -42,6 +41,20 @@ function defaultConfig(): ArisuConfig {
       curatorWeekdays: [1],
       curatorTime: '04:00',
     },
+    routing: {
+      autoRoute: true,
+      autoRouteThreshold: 0.55,
+      autoRouteMargin: 0.15,
+    },
+    lifecycle: {
+      idleHours: 6,
+      maxContinueDays: 5,
+      sweepIntervalMinutes: 2,
+      mainIdleMaintenance: true,
+      mainIdleReflection: true,
+      assemblerEnabled: true,
+      rewindAfterRoute: true,
+    },
   }
 }
 
@@ -49,11 +62,12 @@ function normalizeConfig(raw: unknown, base: ArisuConfig): ArisuConfig {
   const merged = deepMerge(base, isPlainObject(raw) ? raw : {})
   const exp = merged.experience
   const tg = merged.telegram
+  const routing = merged.routing
+  const lifecycle = merged.lifecycle
   const config: ArisuConfig = {
     configFile: expandHome(String(merged.configFile ?? base.configFile)),
     cwd: path.resolve(expandHome(String(merged.cwd ?? base.cwd))),
     stateDir: path.resolve(expandHome(String(merged.stateDir ?? path.join(String(merged.cwd ?? base.cwd), '.arisu')))),
-    mainSessionId: String(merged.mainSessionId || 'arisu-main'),
     timeZone: String(merged.timeZone || 'Asia/Shanghai'),
     taskReportMaxChars: clampInt(merged.taskReportMaxChars, 3000, 200, 20000),
     telegram: {
@@ -83,6 +97,20 @@ function normalizeConfig(raw: unknown, base: ArisuConfig): ArisuConfig {
         : [1],
       curatorTime: typeof exp?.curatorTime === 'string' && /^\d{1,2}:\d{2}(?::\d{2})?$/.test(exp.curatorTime) ? exp.curatorTime : '04:00',
     },
+    routing: {
+      autoRoute: routing?.autoRoute !== false,
+      autoRouteThreshold: clampNumber(routing?.autoRouteThreshold, 0.55, 0, 1),
+      autoRouteMargin: clampNumber(routing?.autoRouteMargin, 0.15, 0, 1),
+    },
+    lifecycle: {
+      idleHours: clampNumber(lifecycle?.idleHours, 6, 0.1, 168),
+      maxContinueDays: clampNumber(lifecycle?.maxContinueDays, 5, 0.5, 365),
+      sweepIntervalMinutes: clampInt(lifecycle?.sweepIntervalMinutes, 2, 1, 1440),
+      mainIdleMaintenance: lifecycle?.mainIdleMaintenance !== false,
+      mainIdleReflection: lifecycle?.mainIdleReflection !== false,
+      assemblerEnabled: lifecycle?.assemblerEnabled !== false,
+      rewindAfterRoute: lifecycle?.rewindAfterRoute !== false,
+    },
   }
   if (config.experience.curatorWeekdays.length === 0) config.experience.curatorWeekdays = [1]
   return config
@@ -108,6 +136,12 @@ export async function loadConfig(pluginConfig: unknown): Promise<ConfigLoadResul
     else warnings.push(`配置文件 ${configFile} 不存在，使用插件内默认配置`)
   }
   const merged = deepMerge(fileConfig, { ...pluginObj, configFile })
+  if (isPlainObject(fileConfig) && 'mainSessionId' in fileConfig) {
+    warnings.push('配置项 mainSessionId 已废弃并被忽略：Arisu 现在使用 DSH 原生 session id，并把映射保存在 state.json 中')
+  }
+  if ('mainSessionId' in pluginObj) {
+    warnings.push('插件配置 mainSessionId 已废弃并被忽略：Arisu 现在使用 DSH 原生 session id，并把映射保存在 state.json 中')
+  }
   const config = normalizeConfig(merged, base)
   return { config, warnings }
 }

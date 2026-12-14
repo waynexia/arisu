@@ -31,6 +31,7 @@ async function makeGateway(options = {}) {
   const state = await StateStore.load(dir, logger)
   const transport = new FakeTransport()
   const received = []
+  const sentRoutes = []
   const gateway = new TelegramGateway({
     host: {
       transport,
@@ -45,8 +46,9 @@ async function makeGateway(options = {}) {
     state,
     logger,
     onMessage: async (message) => { received.push(message) },
+    onSent: async (info) => { sentRoutes.push(info) },
   })
-  return { dir, state, transport, received, gateway }
+  return { dir, state, transport, received, sentRoutes, gateway }
 }
 
 function update(updateId, chatId, userId, text) {
@@ -72,6 +74,29 @@ test('TelegramGateway binds first user and delivers messages, offset persisted',
   assert.equal(received[0].requestId, 'telegram:555:101')
   const sent = await gateway.notifyOwner('hi')
   assert.deepEqual(sent, { chatId: '555', chunks: 1 })
+})
+
+test('TelegramGateway carries reply-to ids and records sent message route metadata', async () => {
+  const { gateway, received, sentRoutes } = await makeGateway({ ownerChatId: '555' })
+  const updateWithReply = {
+    update_id: 30,
+    message: {
+      message_id: 130,
+      chat: { id: 555, type: 'private' },
+      from: { id: 555, username: 'owner' },
+      text: '回复那个话题',
+      reply_to_message: { message_id: 99 },
+    },
+  }
+  await gateway.handleUpdate(updateWithReply)
+  assert.equal(received.length, 1)
+  assert.equal(received[0].replyToMessageId, 99)
+  await gateway.notifyOwner('topic reply', undefined, { sessionId: 'session-t', taskId: 't-1', role: 'task' })
+  assert.equal(sentRoutes.length, 1)
+  assert.equal(sentRoutes[0].chatId, '555')
+  assert.equal(sentRoutes[0].messageId, 1)
+  assert.equal(sentRoutes[0].meta.sessionId, 'session-t')
+  assert.equal(sentRoutes[0].meta.taskId, 't-1')
 })
 
 test('TelegramGateway rejects unauthorized users and enforces allowedUsers', async () => {

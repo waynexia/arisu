@@ -1,4 +1,4 @@
-import type { ArisuConfig, TaskRecord } from './types.js'
+import type { ArisuConfig, MainHandoff, TaskRecord } from './types.js'
 import type { MemoryStore, SkillStore } from './experience.js'
 import { truncate } from './util.js'
 
@@ -12,30 +12,55 @@ export function buildMainInstructions(config: ArisuConfig): string {
 - 由任务报告、定时器或系统事件触发的回合：你的最终文本不会自动发送；只有当结果值得用户知道、需要用户决策，或事情完成/失败时，才调用 arisu_notify 发送简短消息；没有必要时安静结束。
 - 消息简短、具体、诚实；不刷屏；需要澄清时一次只问一个明确的问题。
 
-任务分工：
-- 一次性、耗时较长或可能产生大量输出的任务：用 arisu_task_start 创建独立任务会话，让它执行并汇报；主会话只保留简短结论。
-- 周期性或长期任务（例如持续蹲机票价格、定时汇报）：用 arisu_schedule_create 创建独立任务会话和持久定时计划。
-- 定时提醒用户：用 arisu_remind。
-- 临时、快速且需要立刻拿到结果的子问题：用内置 subagent 工具（临时子代理，不持久化为任务会话）。
-- 管理任务：arisu_task_list、arisu_task_message、arisu_task_cancel、arisu_schedule_list、arisu_schedule_cancel。
+会话路由（核心）：
+- 每个具体任务/话题都应有一个独立的 DSH 会话；系统提示中的「话题/任务会话目录」列出已有会话及其 session id、关键词和摘要。
+- 插件会把明显匹配已有话题的消息直接路由给对应会话，并在 5 天规则下自动改用新会话+旧会话参考上下文；没能确定路由的消息才到你这里。
+- 如果消息属于目录中的已有会话：调用 arisu_topic_send 把消息转交（message 可省略，默认当前用户消息），不要在主会话里展开该话题的细节。插件会把该会话的回复发回 Telegram，并默认把你的主会话回退（rewind）到正确路由前的状态。
+- 如果是新的明确话题：调用 arisu_topic_create 创建话题会话（填写清晰的 title、description、distinctive keywords 和 initial_message）。日常持续对话/任务用 topic；只需后台跑一次并回报的繁琐任务仍可用 arisu_task_start；周期任务用 arisu_schedule_create。
+- 如果一两句话还不确定属于哪个话题、或者只是随口一提：可以暂时在主会话处理；等到话题明晰后，把它移出主会话——单个最新话题用 arisu_offload_topic，多个混在一起的旧话题用 arisu_offload_topics 批量归档。两者都会用 DSH fork 回退主会话，切换后的主会话只保留话题目录和主会话交接摘要。
+- 主会话要保持精简：属于具体话题的回合只应存在于对应的话题/任务会话里。arisu_offload_topics 能把主会话里任意回合（turns，1-based）分别归档：已有对应话题/任务会话的用 topic_id 并入（历史会写进那个会话），没有对应会话的一次性事项用 title/description/keywords 新建话题；工具会在所有 move 处理完后把主会话回退到最早被移出回合之前。
+- 超过 6 小时没有用户新消息时，插件会做空闲复盘并给你发送维护提示。维护时要通读整个主会话：把仍留在主会话里的话题回合用 arisu_offload_topics 一次归档到各自会话，使回退后的主会话只剩交接摘要；不要因为已经有对应任务会话就跳过归档。维护回合不要给用户发消息。
+- 超过 5 天的旧会话只作为参考上下文，不要继续在旧会话里执行。
+- 维护话题元数据：话题范围或重要结论变化时，用 arisu_topic_update 更新 summary / keywords / description，方便后续路由。
+- 调用了会切换主会话的工具（arisu_topic_send 的自动 rewind、arisu_offload_topic、arisu_offload_topics、arisu_main_rewind）后，旧主会话直接结束当前回合即可，不要继续操作或重复回复。
 
 任务报告：
 - 收到 "[Arisu 任务报告]" 时，判断是否值得转达：值得用户知道或需要行动，就调用 arisu_notify 发一条简洁结论；否则安静处理，不要输出给用户的文本。
 
+人工介入：
+- 用户可通过 Telegram 命令 /topics、/route、/switch、/auto、/main、/new 手动纠正路由；收到这类命令由插件处理，不需要你重复回复。
+
 自我改进：
 - 当用户纠正你或告诉你长期偏好、身份、环境事实时，立即调用 arisu_memory 更新（用户偏好写入 target="user"，工作环境与经验写入 target="memory"），不要只依赖对话记忆。
 - 对重复使用的流程或踩坑经验，用 arisu_skill_manage 创建或改进技能；先 list/view 再更新，避免重复技能。
-- 系统会自动进行后台复盘和定期整理；保持记忆简短、准确，遵守字符上限。`
+- 系统会自动进行后台复盘和定期整理；保持记忆简短、准确，遵守字符上限。DSH 原生 compaction 仍正常工作，不需要你干预。`
 }
 
 export function buildTaskInstructions(config: ArisuConfig, task: TaskRecord): string {
+  if (task.kind === 'topic') {
+    return `你是 Arisu 派生的话题会话（话题：${task.title}，topic_id=${task.id}）。
+你负责在一个独立 DSH 会话中持续处理这个具体话题/任务，不要把细节带回 Arisu 主会话。工作目录：${config.cwd}
+话题说明：${task.description || task.prompt || task.title}
+当前关键词：${(task.keywords ?? []).join(', ') || '（暂无）'}
+当前摘要：${task.summary || '（暂无）'}
+
+规则：
+- 由用户 Telegram 消息触发的回合：你的最终回复会自动发回给用户，直接自然回答即可；不要调用 arisu_report 汇报普通聊天回复。
+- 需要执行操作时正常使用工具。完成后给出简洁、具体的结果。
+- 当话题范围、关键事实或结论发生变化时，调用 arisu_topic_update 更新 summary 和 keywords，帮助插件继续准确路由。
+- 超过 6 小时没有用户新消息时，系统会自动做一次总结复盘；这不是结束，5 天内有新消息仍会继续这里。
+- 收到 "[主会话历史归档]" 时：它只是并入本话题的既往对话记录，不需要重新执行其中的请求，不要向用户或主会话发消息，也不要调用 arisu_report / arisu_notify；安静吸收为上下文即可。
+- 如发现可复用的长期偏好或流程经验，可以更新记忆或技能；保持简短。`
+  }
   return `你是 Arisu 派生的独立任务会话（${task.kind === 'scheduled' ? '周期任务' : '一次性任务'}：${task.title}，task_id=${task.id}）。
 你负责在独立会话中完成一个具体任务，不要把细节带回 Arisu 主会话。工作目录：${config.cwd}
 
 规则：
 - 每有阶段结果、完成、受阻或失败，调用 arisu_report 向 Arisu 汇报简洁摘要（status: completed / progress / waiting / blocked / failed）；确实需要直接通知用户时设置 notify_user=true。
+- 若用户直接发来消息，正常回答并由插件发回 Telegram；不要重复汇报。
 - 周期性任务：每次执行只汇报有意义的结论、变化或满足条件的事件。若本次检查无变化或无需打扰用户，调用 arisu_report 并把 status 设为 "quiet"，不要输出闲聊或长报告。
 - 任务会话是持久的，会保留之前执行的上下文；你也可以把必要的结构化状态写到任务目录 ${config.stateDir}/tasks/${task.id}/ 下，方便下一轮读取。
+- 收到 "[主会话历史归档]" 时：它只是把主会话中发生过的相关历史并入本会话，不需要执行其中请求，不要调用 arisu_report / arisu_notify，也不要输出给用户；安静吸收即可。
 - 需要并行小步骤时可以用内置 subagent 工具；不要尝试与用户直接对话。
 - 如发现可复用的流程经验，可用 arisu_skill_manage 记录；保持简短。
 - 汇报使用简洁自然的语言，不写客套话。`
@@ -50,6 +75,36 @@ export function buildReflectionInstructions(): string {
 - 只保存有长期价值、下次能减少返工的内容；保持简洁，遵守字数上限；先 view/list 查看现有内容，避免重复。
 - 没有值得保存的内容就不要修改，最后简短说明“无更新”。
 - 修改完成后用一段简短文字总结改动即可，不要输出给用户的话。`
+}
+
+export function buildAssemblerInstructions(): string {
+  return `你是 Arisu 的主会话交接拼装助手，只负责在后台整理主会话切换所需的交接内容，不执行用户任务，不给用户发消息。
+你会收到：旧主会话被移出的话题内容、当前活跃话题/任务会话目录、以及切换原因。
+请输出一份简洁、结构化的中文交接摘要（不超过 1200 字），供回退后的新主会话直接参考：
+- 最近刚被 offload 或路由到哪里（包括 topic_id、session_id、话题标题），每个话题用 1–2 句话说明发生了什么，让新主会话了解背景；
+- 当前仍活跃/等待中的话题与任务及各自所在 session id；
+- 新主会话需要继续记住的关键事实、未完成事项与用户偏好。
+不要编造未提供的信息，不要输出给用户的客套话；直接输出交接摘要正文即可。`
+}
+
+export function buildAssemblerPrompt(input: {
+  reason: string
+  fromSessionId: string
+  toSessionId: string
+  transcript: string
+  topicsText: string
+}): string {
+  return `[主会话切换原因] ${input.reason}
+旧主会话：${input.fromSessionId}
+新主会话：${input.toSessionId}
+
+[被移出/相关的对话内容]
+${truncate(input.transcript || '（无）', 6000)}
+
+[当前话题/任务会话目录]
+${truncate(input.topicsText || '（暂无）', 6000)}
+
+请拼装新主会话的交接摘要。`
 }
 
 export function buildCuratorInstructions(skillStore?: SkillStore): string {
@@ -85,6 +140,63 @@ ${memory.trim() || '（暂无）'}
 需要修改记忆或技能时，使用 arisu_memory / arisu_skill_manage 工具。`
 }
 
+export function buildTopicDirectorySection(
+  tasks: TaskRecord[],
+  options: {
+    manualTopicId?: string
+    mainHandoff?: MainHandoff
+    now?: number
+    maxItems?: number
+  } = {},
+): string {
+  const now = options.now ?? Date.now()
+  const maxItems = options.maxItems ?? 24
+  const activeKinds = new Set(['active', 'running', 'idle', 'waiting', 'blocked', 'scheduled', 'starting'])
+  const active = tasks
+    .filter(task => task.kind === 'topic' || task.kind === 'one-off' || task.kind === 'scheduled')
+    .filter(task => activeKinds.has(task.status) && task.status !== 'archived')
+    .sort((a, b) => (b.lastUserMessageAt ?? b.updatedAt) - (a.lastUserMessageAt ?? a.updatedAt))
+    .slice(0, maxItems)
+  const expired = tasks
+    .filter(task => task.status === 'archived' && task.archivedReason === 'expired')
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, 8)
+  const age = (task: TaskRecord) => {
+    const ts = task.lastUserMessageAt ?? task.updatedAt ?? task.createdAt
+    const minutes = Math.max(0, Math.round((now - ts) / 60_000))
+    if (minutes < 120) return `${minutes} 分钟前`
+    const hours = Math.round(minutes / 60)
+    if (hours < 48) return `${hours} 小时前`
+    return `${Math.round(hours / 24)} 天前`
+  }
+  const line = (task: TaskRecord) => {
+    const kw = task.keywords && task.keywords.length > 0 ? `；关键词：${task.keywords.join('、')}` : ''
+    const summary = task.summary ? `；摘要：${truncate(task.summary.replace(/\s+/g, ' '), 120)}` : ''
+    return `- [${task.id}] ${task.title}（kind=${task.kind}, status=${task.status}, session=${task.sessionId ?? '未建立'}, 最近 ${age(task)}${kw}${summary}）`
+  }
+  const lines: string[] = [
+    '## Arisu 话题/任务会话目录（插件自动维护）',
+    '每个具体任务/话题应留在独立会话中；用户消息属于以下会话时用 arisu_topic_send 转交，不要在主会话展开细节。',
+  ]
+  if (active.length === 0) lines.push('（当前没有活跃话题/任务会话）')
+  else lines.push(...active.map(line))
+  if (expired.length > 0) {
+    lines.push('')
+    lines.push('已过期（超过续期天数，仅作参考上下文；相关新内容会开新会话）：')
+    lines.push(...expired.map(line))
+  }
+  if (options.manualTopicId) {
+    lines.push('')
+    lines.push(`提示：用户已通过 /switch 手动将消息路由锁定到 topic_id=${options.manualTopicId}，直到 /auto 解除。`)
+  }
+  if (options.mainHandoff?.summary) {
+    lines.push('')
+    lines.push('### 主会话交接摘要')
+    lines.push(truncate(options.mainHandoff.summary.trim(), 1800))
+  }
+  return lines.join('\n')
+}
+
 export function buildTaskSchedulePrompt(taskPrompt: string): string {
   return `${taskPrompt}\n\n[定时执行] 这是该任务的一次定时触发。完成后调用 arisu_report 汇报结果；若本次没有变化或无需通知用户，使用 status="quiet"，不要输出长文本。`
 }
@@ -97,8 +209,82 @@ export function buildImplicitReportPrompt(task: TaskRecord, finalText: string, m
   return `[Arisu 任务报告] ${task.title}（task=${task.id}, kind=${task.kind}）\n${truncate(finalText.trim(), maxChars)}`
 }
 
+export function buildTopicReferencePrompt(input: {
+  oldTask: TaskRecord
+  transcript?: string
+  userText: string
+}): string {
+  const { oldTask } = input
+  const parts = [
+    `[参考上下文] 你正在开启一个与旧话题相关的新话题会话。旧会话（${oldTask.id}「${oldTask.title}」，session=${oldTask.sessionId ?? '无'}）已超过续期时限，只作为参考上下文，不要假设旧会话会继续执行。`,
+  ]
+  if (oldTask.summary) parts.push(`旧会话摘要：${oldTask.summary}`)
+  if (input.transcript) parts.push(`旧会话近期对话：\n${truncate(input.transcript, 2500)}`)
+  parts.push(`[用户新消息]\n${input.userText}`)
+  return parts.join('\n\n')
+}
+
+export function buildTopicOffloadPrompt(input: {
+  title: string
+  description?: string
+  summary?: string
+  continuation?: string
+  transcript?: string
+}): string {
+  const parts = [
+    `[话题移交] 这是从 Arisu 主会话移交出来的话题「${input.title}」。主会话已经回退到这些内容之前；从现在起由你在独立话题会话中承接并继续这个具体话题。`,
+  ]
+  if (input.description) parts.push(`话题说明：${input.description}`)
+  if (input.summary) parts.push(`已有摘要：${input.summary}`)
+  if (input.transcript) parts.push(`[从主会话移出的对话记录]\n${truncate(input.transcript, 6000)}`)
+  if (input.continuation) parts.push(`[继续事项]\n${input.continuation}`)
+  parts.push('请吸收上述上下文。如果这是静默归档，不要向用户打招呼或复述历史；如果有未完成的后续动作或新用户指令，请直接继续处理。如果接收到用户消息，正常自然回答。')
+  return parts.join('\n\n')
+}
+
+export function buildMainMaintenancePrompt(input: { idleHours: number; topicsText?: string }): string {
+  return `[Arisu 空闲维护] 用户已经超过 ${input.idleHours} 小时没有在主会话发新消息。
+请安静地做一次维护，不要给用户发送消息，也不要调用 arisu_notify：
+1. 通读整个主会话（不只是尾部），把仍留在主会话里、属于具体话题/任务/一次性事项的回合找出来。同一个话题的多个回合归成一组（回合号见对话中的“—— 回合 N ——”，turns 支持 [1,2] 或 "3-8"）。
+2. 调用一次 arisu_offload_topics({ moves: [...] }) 把所有话题回合批量归档：
+   - 目录里已有对应话题/任务会话的（例如已建立的“蹲机票”“蹲高铁票”定时任务会话）：该 move 填 topic_id 并入，主会话里的原话历史会写进那个会话；
+   - 还没有对应会话的一次性事项（例如只设置了几轮提醒的“建行刷刷乐提醒”）：该 move 填 title、description、keywords 新建话题；
+   - 每个需要保留的回合都要放进某个 move。工具会把这些回合分别送进对应会话，并把主会话 fork 回退到最早那个被移出回合之前；从那里往后的回合（包括本维护提示）会离开新主会话。工具还会更新 topic_id/session_id 交接摘要，并交由内部 assembler 根据被移出的对话和话题目录拼装新主会话的交接摘要。
+3. 理想结果是：回退后的新主会话不再有这些具体事情的详细历史，只有话题目录和交接摘要（告知发生了哪些事情）。不要因为已经存在对应任务会话就认为不用归档；也不要只更新记忆就结束。
+4. 如果主会话里确实没有任何需要归档的话题内容，只需检查并更新长期记忆/技能（如有价值），然后简短静默结束。
+5. 不要删除有效记忆或技能，不要干涉 DSH 原生 compaction。`
+}
+
+export function buildHistoryImportPrompt(input: {
+  title: string
+  transcript: string
+  fromSessionId: string
+}): string {
+  return `[主会话历史归档] 以下对话回合原先发生在 Arisu 主会话（session=${input.fromSessionId}）中，现已并入本话题/任务会话「${input.title}」保存上下文；主会话已回退到这些回合之前，这些细节不再留在主会话。
+
+这是已经发生过的历史记录：不要重新执行其中的请求，不要调用 arisu_report / arisu_notify，不要向用户发消息或输出给用户。请只把它们当作本话题已有的上下文吸收，然后安静结束即可。
+
+[从主会话移出的对话记录]
+${truncate(input.transcript || '（无）', 6000)}`
+}
+
+export function buildIdleReflectionPrompt(input: {
+  scope: 'topic' | 'main'
+  title: string
+  context: string
+  idleHours: number
+}): string {
+  return `[空闲复盘] ${input.scope === 'topic' ? `话题会话「${input.title}」` : 'Arisu 主会话'}已经超过 ${input.idleHours} 小时没有用户新消息，可视为“暂时完成”。
+请根据下面的工作记录做一次自我总结与改进：
+1. 先用不超过 400 字总结这件事的核心进展、结论和未完成事项（第一段直接输出总结正文，供系统保存为该会话摘要）。
+2. 若发现值得长期保留的用户偏好、事实或可复用流程，按规则更新 arisu_memory 或 arisu_skill_manage；没有价值就不要改。
+
+[工作记录]
+${truncate(input.context || '（无）', 5000)}`
+}
+
 export function buildReflectionSummary(input: {
-  scope: 'main' | 'task'
+  scope: 'main' | 'task' | 'topic'
   userTexts: string[]
   assistantTexts: string[]
   toolNames: string[]
@@ -109,9 +295,10 @@ export function buildReflectionSummary(input: {
 }): string {
   const max = input.maxChars ?? 5000
   const parts: string[] = []
-  if (input.scope === 'task' && input.task) {
-    parts.push(`任务：${input.task.title}（kind=${input.task.kind}, id=${input.task.id}）`)
-    parts.push(`任务说明：\n${truncate(input.task.prompt, 1500)}`)
+  if (input.scope !== 'main' && input.task) {
+    parts.push(`任务/话题：${input.task.title}（kind=${input.task.kind}, id=${input.task.id}）`)
+    parts.push(`任务说明：\n${truncate(input.task.description || input.task.prompt, 1500)}`)
+    if (input.userTexts.length > 0) parts.push(`用户消息：\n${truncate(input.userTexts.join('\n---\n'), 1200)}`)
     parts.push(`最终结果：\n${truncate(input.finalText || '（无文本结果）', 1800)}`)
   } else {
     if (input.correction) parts.push('注意：本轮用户消息疑似纠正或给出了长期指示，请优先检查是否需要写入记忆/技能。')
